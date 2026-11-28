@@ -23,7 +23,7 @@ env:
   # on engine main but not yet in a release tag. Re-point at the next
   # release tag BEFORE dispatching this workflow when the engine train
   # cuts.
-  ENGINE_REF: 01d464a1e714f73082f81c8add1edffbd8f9c38a # the v0.6.93 tag
+  ENGINE_REF: 8829d2ef5226d87694a7df6305dd7b88866597cb # the v0.6.94 tag
 
 jobs:
   publish:
