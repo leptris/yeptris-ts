@@ -19,6 +19,12 @@ sed -e "s/@PROJECT_VERSION_MAJOR@/$1/" \
 # emcc — listing them in EXPORTED_RUNTIME_METHODS is invalid now
 # (the floating emsdk's emcc warns "invalid item", tripping the
 # zero-warning gate; src/index.js reads m.HEAPU8/m.HEAPU32 directly)
+# STACK_SIZE: the C-recursion faces ride the wasm stack (the CBOR
+# encoder's sizing/writing walk, the loadAll rebuild flattener); the
+# 64KB default overflowed at ~128 nesting levels — far below the
+# engine's own DOM depth cap (1000) — turning a legal document into a
+# memory trap that also corrupts the module for every later call.
+# 2MB carries the cap with 4x headroom.
 emcc -O3 -std=c11 \
   -I"$ENGINESRC/include" -I"$ENGINESRC" -I"$ENGINESRC/yeptris" -Igen \
   src/yeptris_wasm.c \
@@ -26,8 +32,9 @@ emcc -O3 -std=c11 \
   "$ENGINESRC"/yeptris/*/*.c \
   "$ENGINESRC"/yeptris/*/*/*.c \
   -s MODULARIZE=1 -s EXPORT_ES6=1 -s ENVIRONMENT=web,node -s EXPORTED_RUNTIME_METHODS="['UTF8ToString','stringToUTF8','lengthBytesUTF8']" \
-  -s EXPORTED_FUNCTIONS='["_yeptris_wasm_load","_yeptris_wasm_load_all","_yeptris_wasm_dump","_yeptris_wasm_dump_ex","_yeptris_wasm_out","_yeptris_wasm_out_len","_yeptris_wasm_out_free","_yeptris_wasm_last_error","_yeptris_wasm_last_error_line","_yeptris_wasm_last_error_column","_yeptris_wasm_events","_yeptris_wasm_event_records","_yeptris_wasm_event_count","_yeptris_wasm_event_arena","_yeptris_wasm_event_arena_len","_yeptris_wasm_events_free","_yeptris_wasm_each_open","_yeptris_wasm_each_open_ex","_yeptris_wasm_each_next","_yeptris_wasm_each_frame","_yeptris_wasm_each_index","_yeptris_wasm_each_close","_yeptris_wasm_validate","_yeptris_wasm_json_schema_validate","_yeptris_wasm_schema_compile","_yeptris_wasm_schema_validate","_yeptris_wasm_schema_free","_yeptris_wasm_plan_compile","_yeptris_wasm_plan_column_count","_yeptris_wasm_plan_free","_yeptris_wasm_plan_walk","_yeptris_wasm_plan_seq","_yeptris_wasm_plan_rows","_yeptris_wasm_plan_kind","_yeptris_wasm_plan_ints","_yeptris_wasm_plan_floats","_yeptris_wasm_plan_strs","_yeptris_wasm_plan_nulls","_yeptris_wasm_plan_walk_free","_yeptris_wasm_tape_parse","_yeptris_wasm_tape_seq","_yeptris_wasm_tape_count","_yeptris_wasm_tape_columns","_yeptris_wasm_tape_kinds","_yeptris_wasm_tape_offs","_yeptris_wasm_tape_lens","_yeptris_wasm_tape_convert","_yeptris_wasm_tape_free","_yeptris_wasm_free","_malloc","_yeptris_wasm_version"]' \
+  -s EXPORTED_FUNCTIONS='["_yeptris_wasm_load","_yeptris_wasm_load_all","_yeptris_wasm_dump","_yeptris_wasm_dump_ex","_yeptris_wasm_out","_yeptris_wasm_out_len","_yeptris_wasm_out_free","_yeptris_wasm_last_error","_yeptris_wasm_last_error_line","_yeptris_wasm_last_error_column","_yeptris_wasm_events","_yeptris_wasm_event_records","_yeptris_wasm_event_count","_yeptris_wasm_event_arena","_yeptris_wasm_event_arena_len","_yeptris_wasm_events_free","_yeptris_wasm_each_open","_yeptris_wasm_each_open_ex","_yeptris_wasm_each_next","_yeptris_wasm_each_frame","_yeptris_wasm_each_index","_yeptris_wasm_each_close","_yeptris_wasm_validate","_yeptris_wasm_json_schema_validate","_yeptris_wasm_schema_compile","_yeptris_wasm_schema_validate","_yeptris_wasm_schema_free","_yeptris_wasm_plan_compile","_yeptris_wasm_plan_column_count","_yeptris_wasm_plan_free","_yeptris_wasm_plan_walk","_yeptris_wasm_plan_seq","_yeptris_wasm_plan_rows","_yeptris_wasm_plan_kind","_yeptris_wasm_plan_ints","_yeptris_wasm_plan_floats","_yeptris_wasm_plan_strs","_yeptris_wasm_plan_nulls","_yeptris_wasm_plan_walk_free","_yeptris_wasm_tape_parse","_yeptris_wasm_tape_seq","_yeptris_wasm_tape_count","_yeptris_wasm_tape_columns","_yeptris_wasm_tape_kinds","_yeptris_wasm_tape_offs","_yeptris_wasm_tape_lens","_yeptris_wasm_tape_convert","_yeptris_wasm_tape_free","_yeptris_wasm_cbor_load","_yeptris_wasm_cbor_load_all","_yeptris_wasm_cbor_dump","_yeptris_wasm_free","_malloc","_yeptris_wasm_version"]' \
   -s WASM_BIGINT=1 \
+  -s STACK_SIZE=2097152 \
   -s ALLOW_MEMORY_GROWTH=1 \
   -o dist/yeptris.mjs
 ls -la dist/

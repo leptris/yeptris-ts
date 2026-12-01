@@ -35,6 +35,10 @@ const yaml = await dump({ name: "yeptris", langs: ["c", "rust"] });
 | `compileSchema(jsonSchema)` | A compiled `Schema` handle — parse the schema ONCE, validate many streams. |
 | `compilePlan(spec)` | A compiled `Plan` handle (plan.h, the rs face's shape) — the query spec parses ONCE, `plan.walk(yaml)` applies it to a document in one C pass and answers typed columns: `rows`, `kind(col)` (`int`/`float`/`str`/`bool`), `ints`/`floats`/`strs` (copies; bools read through `ints` as 0/1) and `nulls` (the null/missing markers). |
 | `parseJsonTape(json)` | A `JsonTape` (tape.h) — the columnar record stream of one strict JSON parse: one record per token, no DOM. `columns()` copies the `kinds`/`offs`/`lens` triple (spans are offsets into YOUR source string), `convert([from, to])` materializes the number records as dense `{ ints, floats }`. The pinned record vocabulary is exported as `TAPE_KINDS`. |
+| `loadCbor(bytes, options?)` | ONE CBOR data item (RFC 8949) decoded into a JavaScript value — the binary face of `load()`, over the engine's RFC 8949 codec (the wasm twin of the ruby `Yeptris::CBOR` / py `yeptris.cbor` faces). `bytes` is `Uint8Array` / `ArrayBuffer` / any typed-array or DataView view (CBOR carries every byte value; strings are refused, never silently UTF-8'd). Options: `strict` (default false) — the engine's STRICT profile, rejecting non-minimal length arguments and non-text map keys. Malformed input throws `YamlError` with the byte offset in the message (CBOR has no line/column). |
+| `loadCborAll(bytes, options?)` | A CBOR Sequence (RFC 8742): every concatenated data item, in stream order (an empty sequence answers `[]`). Takes the same `strict` option. |
+| `dumpCbor(value, options?)` | One JSON-serializable value (or JSON text) encoded as ONE CBOR data item; answers a fresh `Uint8Array`. Options: `canonical` (DEFAULT true, the ruby/py parity) — RFC 8949 s4.2.1 core deterministic profile: minimal lengths, definite lengths, preferred floats, map keys sorted bytewise on their encoded forms; false keeps insertion order. |
+| `dumpCborAll(values, options?)` | An array of values encoded as a CBOR Sequence: the concatenation of the items (each riding `dumpCbor`'s canonical profile). |
 | `version()` | The libyeptris version string. |
 | `wasmModule()` | The cached wasm module instance (diagnostics: heap/memory inspection, the engine's raw exports). |
 | `init()` | Initializes the wasm module (idempotent) — what unlocks the `*Sync` forms. |
@@ -46,7 +50,8 @@ because the FIRST call may initialize the module. After one
 `await init()` (or any async call) the same bodies run synchronously:
 `loadSync`, `loadAllSync`, `loadJSONSync`, `dumpSync`, `eventsSync`,
 `validateSync`, `isValidSync`, `compileSchemaSync`, `compilePlanSync`,
-`parseJsonTapeSync`, `versionSync` —
+`parseJsonTapeSync`, `loadCborSync`, `loadCborAllSync`, `dumpCborSync`,
+`dumpCborAllSync`, `versionSync` —
 same arguments, same answers, no `Promise`. Each `*Sync` form refuses
 to run uninitialized (the lazy import is an async door) and names the
 way out in the error; the `Schema`/`Plan`/`JsonTape` handles' own

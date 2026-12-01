@@ -1204,3 +1204,208 @@ test("parseJsonTapeSync: the tape face rides synchronously after init", async ()
   assert.deepEqual(tape.convert(), { ints: [1, 2], floats: [] });
   tape.free();
 });
+
+// ---- the CBOR face (cbor.h; RFC 8949; issue #70) -------------------------
+//
+// The binary face, the wasm twin of the ruby `Yeptris::CBOR` / py
+// `yeptris.cbor` surfaces. The canonical vector below is the lock the
+// other bindings pin: {"b":{"nested":-3},"a":[1,2.5,null,true,"x"]} ->
+// a261618501f94100f6f561786162a1666e657374656422 (RFC 8949 s4.2.1:
+// minimal lengths — 2.5 rides the half-precision f94100 — preferred
+// floats, map keys sorted bytewise on their encoded forms).
+//
+// The capability probe (the binding-CI law): the face rides NEW wasm
+// exports, so a dist built from an engine predating the symbol simply
+// lacks them — the tests skip cleanly instead of failing, and no
+// ENGINE_REF bump was needed (CBOR has shipped in released tags since
+// the 0.6.6x train).
+
+const CBOR_OK = await (async () => {
+  const { wasmModule } = await import("../src/index.js");
+  try {
+    const m = await wasmModule();
+    return typeof m._yeptris_wasm_cbor_load === "function";
+  } catch {
+    return false; // no buildable dist: every other test fails already
+  }
+})();
+const CBOR_SKIP = !CBOR_OK &&
+  "the loaded wasm predates the CBOR face (capability probe — rebuild with build.sh)";
+
+const hex = (bytes) =>
+  Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+const unhex = (s) => Uint8Array.from(s.match(/../g) ?? [], (b) => parseInt(b, 16));
+
+const VECTOR = { b: { nested: -3 }, a: [1, 2.5, null, true, "x"] };
+const VECTOR_HEX = "a261618501f94100f6f561786162a1666e657374656422";
+
+test("cbor: the canonical vector locks (the cross-binding parity pin)", { skip: CBOR_SKIP },
+  async () => {
+    const { dumpCbor } = await import("../src/index.js");
+    assert.equal(hex(await dumpCbor(VECTOR)), VECTOR_HEX);
+  });
+
+test("cbor: canonical=false keeps insertion order (b before a)", { skip: CBOR_SKIP },
+  async () => {
+    const { dumpCbor } = await import("../src/index.js");
+    const out = await dumpCbor(VECTOR, { canonical: false });
+    assert.equal(hex(out.slice(0, 3)), "a26162", "map(2), key \"b\" first");
+    assert.notEqual(hex(out), VECTOR_HEX);
+  });
+
+test("cbor: loadCbor materializes the canonical vector", { skip: CBOR_SKIP },
+  async () => {
+    const { loadCbor } = await import("../src/index.js");
+    assert.deepEqual(await loadCbor(unhex(VECTOR_HEX)), {
+      a: [1, 2.5, null, true, "x"],
+      b: { nested: -3 },
+    });
+  });
+
+test("cbor: preferred floats decode exactly (2.5 rides half precision)", { skip: CBOR_SKIP },
+  async () => {
+    const { loadCbor, dumpCbor } = await import("../src/index.js");
+    assert.equal((await loadCbor(unhex(VECTOR_HEX))).a[1], 2.5);
+    // a double that survives no shorter form keeps the 8-byte encode
+    assert.equal(hex(await dumpCbor(0.1)), "fb3fb999999999999a");
+    assert.equal(await loadCbor(await dumpCbor(0.1)), 0.1);
+  });
+
+test("cbor: round trip is byte-stable (encode(decode(x)) == x)", { skip: CBOR_SKIP },
+  async () => {
+    const { loadCbor, dumpCbor } = await import("../src/index.js");
+    const bytes = await dumpCbor(VECTOR);
+    assert.equal(hex(await dumpCbor(await loadCbor(bytes))), hex(bytes));
+  });
+
+test("cbor: strict rejects non-text map keys; lenient materializes their text", { skip: CBOR_SKIP },
+  async () => {
+    const { loadCbor } = await import("../src/index.js");
+    const intKey = unhex("a1016178"); // { 1: "x" }
+    await assert.rejects(
+      () => loadCbor(intKey, { strict: true }),
+      (e) => e.name === "YamlError");
+    // lenient: the int key 1 arrives as the TEXT key "1" — JS objects
+    // have string keys by law (the decoder's representation ledger)
+    assert.deepEqual(await loadCbor(intKey), { 1: "x" });
+  });
+
+test("cbor: structure keys reject in BOTH modes", { skip: CBOR_SKIP },
+  async () => {
+    const { loadCbor } = await import("../src/index.js");
+    const mapKey = unhex("a1a16161016178"); // { {"a": 1}: "x" }
+    await assert.rejects(() => loadCbor(mapKey), (e) => e.name === "YamlError");
+    await assert.rejects(
+      () => loadCbor(mapKey, { strict: true }),
+      (e) => e.name === "YamlError");
+  });
+
+test("cbor: truncated input fails with the engine's byte offset", { skip: CBOR_SKIP },
+  async () => {
+    const { loadCbor } = await import("../src/index.js");
+    const bytes = unhex(VECTOR_HEX);
+    await assert.rejects(
+      () => loadCbor(bytes.slice(0, bytes.length - 2)),
+      (e) => e.name === "YamlError" && /byte/.test(e.message));
+    // empty input is not one data item
+    await assert.rejects(
+      () => loadCbor(new Uint8Array(0)),
+      (e) => e.name === "YamlError");
+  });
+
+test("cbor: deep nesting walks (the iterative decoder, no C-stack ride)", { skip: CBOR_SKIP },
+  async () => {
+    const { loadCbor, dumpCbor } = await import("../src/index.js");
+    let deep = 1;
+    for (let i = 0; i < 300; i++) deep = [deep];
+    assert.deepEqual(await loadCbor(await dumpCbor(deep)), deep);
+  });
+
+test("cbor: absurd depth refuses (the depth cap, never a crash)", { skip: CBOR_SKIP },
+  async () => {
+    const { dumpCbor } = await import("../src/index.js");
+    let veryDeep = 1;
+    for (let i = 0; i < 1200; i++) veryDeep = [veryDeep];
+    await assert.rejects(
+      () => dumpCbor(veryDeep),
+      (e) => e.name === "YamlError");
+  });
+
+test("cbor: sequence faces ride (RFC 8742)", { skip: CBOR_SKIP },
+  async () => {
+    const { loadCborAll, dumpCborAll } = await import("../src/index.js");
+    const seq = await dumpCborAll([1, "x", [true, null]]);
+    assert.equal(hex(seq), "01617882f5f6", "items concatenated, no framing");
+    assert.deepEqual(await loadCborAll(seq), [1, "x", [true, null]]);
+    // the empty sequence: zero bytes, zero items
+    assert.equal((await dumpCborAll([])).length, 0);
+    assert.deepEqual(await loadCborAll(new Uint8Array(0)), []);
+  });
+
+test("cbor: bytes I/O shape (views, ArrayBuffer, DataView; strings refused)", { skip: CBOR_SKIP },
+  async () => {
+    const { loadCborAll } = await import("../src/index.js");
+    const u8 = unhex("016178");
+    const ab = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+    assert.deepEqual(await loadCborAll(u8), [1, "x"]);
+    assert.deepEqual(await loadCborAll(ab), [1, "x"]);
+    assert.deepEqual(await loadCborAll(new DataView(ab)), [1, "x"]);
+    // CBOR carries every byte value: strings are not bytes — refused,
+    // never silently UTF-8'd
+    await assert.rejects(() => loadCborAll("016178"), TypeError);
+  });
+
+test("cbor: option strictness (the dump precedent)", { skip: CBOR_SKIP },
+  async () => {
+    const { loadCbor, dumpCbor, dumpCborAll } = await import("../src/index.js");
+    await assert.rejects(() => loadCbor(unhex("01"), { nope: 1 }), TypeError);
+    await assert.rejects(() => loadCbor(unhex("01"), { strict: 1 }), TypeError);
+    await assert.rejects(() => dumpCbor(1, { canonical: 1 }), TypeError);
+    await assert.rejects(() => dumpCbor(1, { indent: 2 }), TypeError);
+    await assert.rejects(() => dumpCborAll(1), TypeError);
+  });
+
+test("cbor: the out buffer frees after every call (success and error)", { skip: CBOR_SKIP },
+  async () => {
+    const { loadCbor, dumpCbor, wasmModule } = await import("../src/index.js");
+    const m = await wasmModule(); // THE instance every face shares
+    await loadCbor(unhex("01"));
+    assert.equal(m._yeptris_wasm_out(), 0, "out not freed after loadCbor");
+    await dumpCbor(1);
+    assert.equal(m._yeptris_wasm_out(), 0, "out not freed after dumpCbor");
+    await assert.rejects(() => loadCbor(new Uint8Array(0))); // an ERROR call
+    assert.equal(m._yeptris_wasm_out(), 0);
+  });
+
+test("cbor: sync twins answer like the async forms after init", { skip: CBOR_SKIP },
+  async () => {
+    const { init, loadCborSync, dumpCborSync, loadCborAllSync, dumpCborAllSync } =
+      await import("../src/index.js");
+    await init();
+    const bytes = dumpCborSync(VECTOR);
+    assert.equal(hex(bytes), VECTOR_HEX);
+    assert.deepEqual(loadCborSync(bytes), VECTOR);
+    assert.deepEqual(loadCborAllSync(dumpCborAllSync([1, "x"])), [1, "x"]);
+  });
+
+test("cbor: the module guard carries the CBOR exports", { skip: CBOR_SKIP },
+  async () => {
+    const { wasmModule } = await import("../src/index.js");
+    const m = await wasmModule();
+    for (const fn of ["_yeptris_wasm_cbor_load", "_yeptris_wasm_cbor_load_all",
+                      "_yeptris_wasm_cbor_dump"]) {
+      assert.equal(typeof m[fn], "function", `${fn} must be exported`);
+    }
+  });
+
+test("cbor: the wasm bundle budget holds", async () => {
+  // the CBOR face must not blow the bundle: the engine's cbor/*.c
+  // sources were dead-stripped from every build until the doors
+  // referenced them, so the delta is the codec itself plus the three
+  // exported wrappers. Measured (emsdk 3.1.50, engine v0.6.60):
+  // 315715 -> 341178 bytes (+8.1%). The budget line is generous on
+  // purpose — a 2x growth is what this test refuses.
+  const { readFileSync } = await import("node:fs");
+  const size = readFileSync(new URL("../dist/yeptris.wasm", import.meta.url)).length;
+  assert.ok(size < 1024 * 1024, `wasm bundle ${size} bytes exceeds the 1 MiB budget`);
+});

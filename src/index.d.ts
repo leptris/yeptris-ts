@@ -209,6 +209,73 @@ export declare class JsonTape {
  * number grammar at parse). */
 export declare function parseJsonTape(json: string): Promise<JsonTape>;
 
+// ---- the CBOR face (cbor.h; RFC 8949) -----------------------------------
+
+/** CBOR input: bytes only — CBOR carries every byte value (NULs
+ * included), so strings are refused rather than silently UTF-8'd. */
+export type CborBytes = Uint8Array | ArrayBuffer | ArrayBufferView;
+
+/** loadCbor's options door: the engine's decode flags. Unknown or
+ * mistyped options throw TypeError (the dump precedent). */
+export interface CborLoadOptions {
+  /** The engine's YEPTRIS_CBOR_STRICT profile (default false):
+   *  rejects non-minimal length arguments and non-text map keys.
+   *  Lenient materializes diagnostic TEXT for scalar keys (the int
+   *  key 1 arrives as the text key "1" — JS objects have string keys
+   *  by law). */
+  strict?: boolean;
+}
+
+/** dumpCbor's options door: the engine's encode flags. Unknown or
+ * mistyped options throw TypeError. */
+export interface CborDumpOptions {
+  /** RFC 8949 s4.2.1 core deterministic profile (DEFAULT true, the
+   *  ruby/py parity): minimal lengths, definite lengths, preferred
+   *  floats, map keys sorted bytewise on their encoded forms. false
+   *  keeps insertion order. */
+  canonical?: boolean;
+}
+
+/** Decode ONE CBOR data item (RFC 8949) into a JavaScript value — the
+ * binary face of load() (ruby `Yeptris::CBOR.load` / py
+ * `yeptris.cbor.load` parity). Materializes through the engine's
+ * compact JSON render (JSON.parse), so the answer is the JSON data
+ * model; integers beyond int64 and byte strings arrive as their
+ * documented text forms (the decoder's representation ledger). Throws
+ * YamlError on malformed input — the message carries the byte offset
+ * (CBOR has no line/column). */
+export declare function loadCbor(
+  bytes: CborBytes,
+  options?: CborLoadOptions,
+): Promise<unknown>;
+
+/** Decode a CBOR Sequence (RFC 8742): every concatenated data item, in
+ * stream order (the binary face of loadAll(); ruby load_sequence / py
+ * load_all). An empty sequence answers []. Throws YamlError on
+ * malformed input, with the engine's item index + byte offset on the
+ * message. */
+export declare function loadCborAll(
+  bytes: CborBytes,
+  options?: CborLoadOptions,
+): Promise<unknown[]>;
+
+/** Encode one JSON-serializable value (or JSON text) as ONE CBOR data
+ * item — the binary face of dump() (ruby `Yeptris::CBOR.dump` / py
+ * `yeptris.cbor.dump` parity). Answers a fresh Uint8Array. Throws
+ * YamlError on JSON that does not parse. */
+export declare function dumpCbor(
+  value: string | unknown,
+  options?: CborDumpOptions,
+): Promise<Uint8Array>;
+
+/** Encode an array of values as a CBOR Sequence (RFC 8742): the
+ * concatenation of the items (ruby dump_sequence / py dump_all).
+ * Answers a fresh Uint8Array. */
+export declare function dumpCborAll(
+  values: unknown[],
+  options?: CborDumpOptions,
+): Promise<Uint8Array>;
+
 /** Validate a YAML stream, answering the WHOLE report: every
  * diagnostic, in engine order ([] when valid). Without options the
  * core-family walk runs. Throws YamlError when the stream does not
@@ -429,6 +496,30 @@ export declare function compilePlanSync(spec: object | string): Plan;
 
 /** parseJsonTape's Sync twin. Throws unless the module is initialized. */
 export declare function parseJsonTapeSync(json: string): JsonTape;
+
+/** loadCbor's Sync twin. Throws unless the module is initialized. */
+export declare function loadCborSync(
+  bytes: CborBytes,
+  options?: CborLoadOptions,
+): unknown;
+
+/** loadCborAll's Sync twin. Throws unless the module is initialized. */
+export declare function loadCborAllSync(
+  bytes: CborBytes,
+  options?: CborLoadOptions,
+): unknown[];
+
+/** dumpCbor's Sync twin. Throws unless the module is initialized. */
+export declare function dumpCborSync(
+  value: string | unknown,
+  options?: CborDumpOptions,
+): Uint8Array;
+
+/** dumpCborAll's Sync twin. Throws unless the module is initialized. */
+export declare function dumpCborAllSync(
+  values: unknown[],
+  options?: CborDumpOptions,
+): Uint8Array;
 
 /** eachDocument's Sync twin: a sync generator over an initialized
  * module (await init() first). Throws unless the module is
