@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "yeptris/cbor.h"
 #include "yeptris/dom.h"
 #include "yeptris/emit.h"
 #include "yeptris/error.h"
@@ -1122,4 +1123,163 @@ void yeptris_wasm_tape_free(void) {
     }
     free(g_tp_buf);
     g_tp_buf = NULL;
+}
+
+/* ---- the CBOR face (cbor.h) --------------------------------------------
+ *
+ * RFC 8949 over the same DOM: decode builds the document yeptris_parse
+ * would have, encode consumes one (the dump feed re-parses the JSON
+ * wire through yeptris_parse — the dump face's route; see below).
+ * The engine's cbor sources compile into this bundle already (the
+ * build globs every subsystem dir under src/yeptris); these exports
+ * are the wasm doors.
+ *
+ * Byte fidelity across the boundary: CBOR INPUT may carry every byte
+ * value including NULs, so it crosses as a raw (ptr,len) span the host
+ * copies onto the heap (never stringToUTF8, which mangles binary); the
+ * DECODE answer leaves as the compact JSON render
+ * (yeptris_serialize_json_ex — JSON.parse's materialization door, the
+ * same door load uses); the ENCODE answer leaves as RAW BYTES through
+ * the g_out discipline (g_out_len is the byte count; the host slices
+ * the heap span and out_free releases it — UTF8ToString would truncate
+ * at the first NUL).
+ *
+ * opts rides the engine's flag bits verbatim: YEPTRIS_CBOR_STRICT
+ * (decode: minimal-length arguments and text-string map keys only) and
+ * YEPTRIS_CBOR_CANONICAL (encode: RFC 8949 s4.2.1 core deterministic
+ * profile — minimal lengths, definite lengths, preferred floats, map
+ * keys sorted bytewise on their encoded forms). The JS door spells
+ * them strict / canonical (the ruby/py parity; canonical defaults ON
+ * for dump, strict OFF for load — the faces' shared default).
+ *
+ * Errors: CBOR diagnostics carry no line/column — the engine's channel
+ * holds the byte offset in the message ("... at byte N") and
+ * capture_error copies it verbatim, so the JS YamlError lands with
+ * line/column 0 and the offset spelled in the text. A sequence item
+ * that fails mid-walk aborts the sink (nonzero return); every item the
+ * sink already delivered was owned and freed by the sink itself. */
+
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_cbor_load(const char *data, size_t len, int opts) {
+    YeptrisStatus st = YEPTRIS_OK;
+    YeptrisDocument doc = yeptris_cbor_decode(data, len, (uint32_t)opts, &st);
+    if (doc == NULL) {
+        capture_error();
+        return (int)st;
+    }
+    size_t out_len = 0;
+    char *out = yeptris_serialize_json_ex(doc, &out_len, 1);
+    yeptris_document_free(doc);
+    if (out == NULL) {
+        capture_plain("serialization failed");
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    publish_out(out, out_len);
+    return YEPTRIS_OK;
+}
+
+/* The load_all sink: appends each item's compact JSON into one array
+ * text. The callback OWNS every item (cbor.h) — freed here on both
+ * paths; a serialize failure aborts the walk (nonzero). */
+static int yw_cbor_seq_item(void *ctx, YeptrisDocument item, size_t index) {
+    (void)index; /* the array spells order positionally */
+    yw_buf *b = (yw_buf *)ctx;
+    size_t out_len = 0;
+    char *out = yeptris_serialize_json_ex(item, &out_len, 1);
+    yeptris_document_free(item);
+    if (out == NULL) {
+        return 1; /* abort the iteration; the caller reports MEMORY */
+    }
+    if (b->len != 1) { /* after the opening '[': comma between items */
+        yw_buf_puts(b, ",");
+    }
+    yw_buf_grow(b, out_len);
+    if (!b->failed) {
+        memcpy(b->p + b->len, out, out_len);
+        b->len += out_len;
+    }
+    free(out);
+    return b->failed ? 1 : 0;
+}
+
+/* CBOR Sequences (RFC 8742) -> a JSON array of every item, in stream
+ * order. An empty sequence (and empty input) answers "[]"; a
+ * truncated/malformed tail fails with the engine's item-index + byte
+ * offset on the channel. The py face's defensive rule rides too: a
+ * nonempty input that delivers zero items without an error status is
+ * a parse failure, never a silent empty answer. */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_cbor_load_all(const char *data, size_t len, int opts) {
+    yw_buf b;
+    memset(&b, 0, sizeof b);
+    yw_buf_puts(&b, "[");
+    YeptrisStatus st = YEPTRIS_OK;
+    size_t n = yeptris_cbor_decode_sequence(data, len, (uint32_t)opts, yw_cbor_seq_item, &b, &st);
+    if (b.failed) {
+        free(b.p);
+        capture_plain("a sequence item failed to serialize");
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    if (st != YEPTRIS_OK) {
+        free(b.p);
+        capture_error();
+        return (int)st;
+    }
+    if (n == 0 && len > 0) {
+        free(b.p);
+        capture_plain("no CBOR items decoded");
+        return YEPTRIS_ERROR_PARSE;
+    }
+    yw_buf_puts(&b, "]");
+    if (b.failed) {
+        free(b.p);
+        capture_plain("sequence serialization failed");
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    /* Ownership moves to g_out: yeptris_wasm_out_free releases it via
+     * yeptris_free (plain free) — the same allocator this realloc/
+     * malloc pair rides, so the hand-off is symmetric (the report
+     * drain's precedent). */
+    publish_out(b.p, b.len);
+    return YEPTRIS_OK;
+}
+
+/* Strict JSON IN -> one CBOR data item OUT (raw bytes in g_out). The
+ * feed rides yeptris_parse — the same route the wasm dump face rides
+ * (JSON is a subset of YAML 1.2 flow, so the one parse engine takes
+ * it; the stringify wire's quoted strings ride in as quoted scalars,
+ * its numbers/words as resolver-typed plains). The strict-JSON reader
+ * is not the feed on purpose: its grammar walk depth-caps below the
+ * DOM's own cap on this engine pin and refuses a quoted-string root —
+ * both legal JSON.stringify shapes. The unencodable class (an alias
+ * cannot arrive over a JSON wire; a non-decimal tag spell cannot
+ * either) answers UNSUPPORTED with the engine's why on the channel —
+ * guarded against a stale channel the way the plan-compile door is:
+ * unchanged means the engine said nothing, and a generic reason
+ * stands instead of a lie. */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_cbor_dump(const char *data, size_t len, int opts) {
+    char prev[256];
+    const char *b0 = yeptris_last_error(NULL, NULL);
+    snprintf(prev, sizeof prev, "%s", b0 ? b0 : "");
+    YeptrisStatus st = YEPTRIS_OK;
+    YeptrisDocument doc = yeptris_parse(data, len, &st);
+    if (doc == NULL) {
+        capture_error(); /* the JSON itself refused: the engine's why */
+        return (int)st;
+    }
+    size_t out_len = 0;
+    void *out = yeptris_cbor_encode(doc, (uint32_t)opts, &out_len);
+    yeptris_document_free(doc);
+    if (out == NULL) {
+        const char *after = yeptris_last_error(NULL, NULL);
+        if (after != NULL && after[0] != '\0' && strcmp(after, prev) != 0) {
+            capture_error();
+        } else {
+            capture_plain("cbor encode failed");
+        }
+        return YEPTRIS_ERROR_UNSUPPORTED;
+    }
+    publish_out((char *)out, out_len);
+    return YEPTRIS_OK;
 }

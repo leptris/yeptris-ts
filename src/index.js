@@ -1424,6 +1424,250 @@ export async function parseJsonTape(json) {
   return parseJsonTapeCore(m, json);
 }
 
+// ---- the CBOR face (cbor.h; RFC 8949) -----------------------------------
+//
+// The binary face, the wasm twin of the ruby (`Yeptris::CBOR`) and py
+// (`yeptris.cbor`) surfaces: decode builds the DOM yeptris_parse
+// would have and materializes through the COMPACT JSON render
+// (JSON.parse — load's materialization door); encode re-parses the
+// JSON wire through the dump face's parse route (JSON is a subset of
+// YAML 1.2 flow) and hands the document to the C encoder. The engine
+// sources ride every bundle already (build.sh's subsystem globs
+// reach src/yeptris/cbor); these doors are the exports (the issue's
+// parity ask: core/rs/ruby/python carry CBOR, the wasm lane did not).
+//
+// Bytes, not text: CBOR input crosses as a raw heap span (it carries
+// every byte value including NULs — the stringToUTF8 route the text
+// faces use would mangle it) and the encode answer leaves as RAW
+// BYTES through the g_out discipline (out_len is a byte count;
+// UTF8ToString would truncate at the first NUL). opts rides the
+// engine's flag bits verbatim — YEPTRIS_CBOR_STRICT (decode) and
+// YEPTRIS_CBOR_CANONICAL (encode; RFC 8949 s4.2.1 core deterministic
+// profile: minimal lengths, definite lengths, preferred floats, map
+// keys sorted bytewise on their encoded forms). The defaults are the
+// faces' shared defaults: strict OFF (ruby/py load), canonical ON
+// (ruby/py dump).
+//
+// Errors: CBOR diagnostics carry no line/column — the engine's message
+// spells the byte offset ("... at byte N") and the YamlError rides it
+// verbatim (line/column 0 suppress the position suffix, the class's
+// own law).
+
+/** The capability probe (the each_open_ex precedent): the CBOR doors
+ * ride NEW exports, so a dist built before the face simply lacks them.
+ * Refused loudly at call time, naming the way out; the test lane
+ * skips cleanly when the loaded engine predates the face. */
+function cborProbe(mod, who) {
+  if (typeof mod._yeptris_wasm_cbor_load !== "function") {
+    throw new Error(
+      `yeptris: ${who} needs a dist rebuilt with build.sh — the loaded ` +
+        "wasm predates the CBOR face (stale artifact)");
+  }
+}
+
+/** Copies CBOR bytes onto the heap: a raw (ptr, len) span, never the
+ * text route. Accepts Uint8Array/ArrayBuffer/any typed array or
+ * DataView view; a string is refused (strings are not bytes — the
+ * caller encodes their text first). */
+function bytesIn(mod, input, who) {
+  let view;
+  if (input instanceof ArrayBuffer) {
+    view = new Uint8Array(input);
+  } else if (ArrayBuffer.isView(input)) {
+    view = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  if (view === undefined) {
+    throw new TypeError(
+      `yeptris: ${who} takes CBOR bytes (Uint8Array, ArrayBuffer, or a ` +
+        `typed array / DataView view) — not ${typeof input}`);
+  }
+  const ptr = mod._malloc(view.byteLength > 0 ? view.byteLength : 1);
+  // the view is fetched AFTER the malloc (it may grow the memory, and
+  // the heap views re-bind on growth)
+  mod.HEAPU8.set(view, ptr);
+  return [ptr, view.byteLength];
+}
+
+/** The raw-bytes answer: one COPIED Uint8Array out of the heap (slice,
+ * never subarray — the heap span dies at out_free). The views are
+ * fetched after the call for the same growth law. */
+function bytesOut(mod) {
+  const len = mod._yeptris_wasm_out_len();
+  const p = mod._yeptris_wasm_out();
+  const out = mod.HEAPU8.slice(p, p + len);
+  mod._yeptris_wasm_out_free();
+  return out;
+}
+
+function parseCborLoadOptions(options, who) {
+  if (options === undefined || options === null) {
+    return { strict: false }; // the faces' shared default
+  }
+  if (typeof options !== "object") {
+    throw new TypeError(`yeptris: ${who} options must be an object`);
+  }
+  for (const key of Object.keys(options)) {
+    if (key !== "strict") {
+      throw new TypeError(
+        `yeptris: ${who} option "${key}" is not supported ` +
+          "(the surface is strict)");
+    }
+  }
+  let strict = false;
+  if (options.strict !== undefined) {
+    if (typeof options.strict !== "boolean") {
+      throw new TypeError(`yeptris: ${who} option strict must be a boolean`);
+    }
+    strict = options.strict;
+  }
+  return { strict };
+}
+
+function parseCborDumpOptions(options, who) {
+  if (options === undefined || options === null) {
+    return { canonical: true }; // ruby/py parity: dump canonicalizes
+  }
+  if (typeof options !== "object") {
+    throw new TypeError(`yeptris: ${who} options must be an object`);
+  }
+  for (const key of Object.keys(options)) {
+    if (key !== "canonical") {
+      throw new TypeError(
+        `yeptris: ${who} option "${key}" is not supported ` +
+          "(the surface is canonical)");
+    }
+  }
+  let canonical = true;
+  if (options.canonical !== undefined) {
+    if (typeof options.canonical !== "boolean") {
+      throw new TypeError(`yeptris: ${who} option canonical must be a boolean`);
+    }
+    canonical = options.canonical;
+  }
+  return { canonical };
+}
+
+function loadCborCore(mod, bytes, co) {
+  cborProbe(mod, "loadCbor");
+  const [ptr, len] = bytesIn(mod, bytes, "loadCbor");
+  try {
+    const st = mod._yeptris_wasm_cbor_load(ptr, len, co.strict ? 1 : 0);
+    if (st !== 0) {
+      throw failFrom(mod);
+    }
+    return JSON.parse(
+      mod.UTF8ToString(mod._yeptris_wasm_out(), mod._yeptris_wasm_out_len()));
+  } finally {
+    freeCstr(mod, ptr);
+    mod._yeptris_wasm_out_free(); // idempotent (frees NULL = no-op)
+  }
+}
+
+function loadCborAllCore(mod, bytes, co) {
+  cborProbe(mod, "loadCborAll");
+  const [ptr, len] = bytesIn(mod, bytes, "loadCborAll");
+  try {
+    const st = mod._yeptris_wasm_cbor_load_all(ptr, len, co.strict ? 1 : 0);
+    if (st !== 0) {
+      throw failFrom(mod);
+    }
+    return JSON.parse(
+      mod.UTF8ToString(mod._yeptris_wasm_out(), mod._yeptris_wasm_out_len()));
+  } finally {
+    freeCstr(mod, ptr);
+    mod._yeptris_wasm_out_free();
+  }
+}
+
+function dumpCborCore(mod, value, co) {
+  cborProbe(mod, "dumpCbor");
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  const [ptr, len] = cstr(mod, text); // the JSON wire is text
+  try {
+    const st = mod._yeptris_wasm_cbor_dump(ptr, len, co.canonical ? 2 : 0);
+    if (st !== 0) {
+      throw failFrom(mod);
+    }
+    return bytesOut(mod);
+  } finally {
+    freeCstr(mod, ptr);
+    mod._yeptris_wasm_out_free();
+  }
+}
+
+function dumpCborAllCore(mod, values, co) {
+  cborProbe(mod, "dumpCborAll");
+  if (!Array.isArray(values)) {
+    throw new TypeError(
+      "yeptris: dumpCborAll takes an array of values (the sequence's items)");
+  }
+  // the engine's sequence law: the sequence IS the concatenation of
+  // its items — each rides dumpCbor's routes (the py face's join)
+  const parts = values.map((v) => dumpCborCore(mod, v, co));
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+/** Decode ONE CBOR data item (RFC 8949) into a JavaScript value — the
+ * binary face of load(), the wasm twin of the ruby
+ * `Yeptris::CBOR.load` / py `yeptris.cbor.load`. `bytes` is
+ * Uint8Array | ArrayBuffer | any typed array or DataView view (CBOR
+ * carries every byte value — strings are not bytes and are refused,
+ * never silently UTF-8'd). Materializes through the engine's compact
+ * JSON render (JSON.parse), so the answer is the JSON data model:
+ * integers beyond int64 and byte strings arrive as their documented
+ * text forms (the decoder's representation ledger). options: strict —
+ * the engine's STRICT profile (default false): rejects non-minimal
+ * length arguments and non-text map keys; lenient materializes
+ * diagnostic TEXT for scalar keys (the int key 1 arrives as the text
+ * key "1" — JS objects have string keys by law). Throws YamlError on
+ * malformed input — the message carries the byte offset (CBOR has no
+ * line/column). */
+export async function loadCbor(bytes, options) {
+  const m = await mod();
+  return loadCborCore(m, bytes, parseCborLoadOptions(options, "loadCbor"));
+}
+
+/** Decode a CBOR Sequence (RFC 8742): every concatenated data item,
+ * in stream order (the binary face of loadAll(); ruby's
+ * load_sequence / py's load_all). An empty sequence (and empty input)
+ * answers []. options: strict (default false) — the engine's STRICT
+ * profile across every item. Throws YamlError on malformed input,
+ * with the engine's item index + byte offset on the message. */
+export async function loadCborAll(bytes, options) {
+  const m = await mod();
+  return loadCborAllCore(m, bytes, parseCborLoadOptions(options, "loadCborAll"));
+}
+
+/** Encode one JSON-serializable value (or JSON text) as ONE CBOR data
+ * item: the binary face of dump(), the wasm twin of the ruby
+ * `Yeptris::CBOR.dump` / py `yeptris.cbor.dump`. Answers a Uint8Array
+ * (a fresh copy — nothing retained). options: canonical (DEFAULT
+ * true, the ruby/py parity) — RFC 8949 s4.2.1 core deterministic
+ * profile: minimal lengths, definite lengths, preferred floats, map
+ * keys sorted bytewise on their encoded forms; false keeps insertion
+ * order. encode(decode(x)) is byte-stable across repeated calls. */
+export async function dumpCbor(value, options) {
+  const m = await mod();
+  return dumpCborCore(m, value, parseCborDumpOptions(options, "dumpCbor"));
+}
+
+/** Encode an array of values as a CBOR Sequence (RFC 8742): the
+ * CONCATENATION of the items (the engine's sequence law; ruby's
+ * dump_sequence / py's dump_all). options: canonical (default true) —
+ * each item rides dumpCbor's canonical profile. */
+export async function dumpCborAll(values, options) {
+  const m = await mod();
+  return dumpCborAllCore(m, values, parseCborDumpOptions(options, "dumpCborAll"));
+}
+
 /** Parse YAML text and return the document as a JavaScript value
  * (the engine's canonical JSON, JSON.parse'd). Throws YamlError with
  * line/column on malformed input. A multi-document stream answers
@@ -1577,6 +1821,38 @@ export function compilePlanSync(spec) {
 /** parseJsonTape's Sync twin. Throws unless the module is initialized. */
 export function parseJsonTapeSync(json) {
   return parseJsonTapeCore(requireMod("parseJsonTapeSync"), json);
+}
+
+/** loadCbor's Sync twin. Throws unless the module is initialized. */
+export function loadCborSync(bytes, options) {
+  return loadCborCore(
+    requireMod("loadCborSync"),
+    bytes,
+    parseCborLoadOptions(options, "loadCborSync"));
+}
+
+/** loadCborAll's Sync twin. Throws unless the module is initialized. */
+export function loadCborAllSync(bytes, options) {
+  return loadCborAllCore(
+    requireMod("loadCborAllSync"),
+    bytes,
+    parseCborLoadOptions(options, "loadCborAllSync"));
+}
+
+/** dumpCbor's Sync twin. Throws unless the module is initialized. */
+export function dumpCborSync(value, options) {
+  return dumpCborCore(
+    requireMod("dumpCborSync"),
+    value,
+    parseCborDumpOptions(options, "dumpCborSync"));
+}
+
+/** dumpCborAll's Sync twin. Throws unless the module is initialized. */
+export function dumpCborAllSync(values, options) {
+  return dumpCborAllCore(
+    requireMod("dumpCborAllSync"),
+    values,
+    parseCborDumpOptions(options, "dumpCborAllSync"));
 }
 
 /** version's Sync twin. Throws unless the module is initialized. */
