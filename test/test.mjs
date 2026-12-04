@@ -1205,6 +1205,303 @@ test("parseJsonTapeSync: the tape face rides synchronously after init", async ()
   tape.free();
 });
 
+// ---- the tape's two boundary crossings (#78) -----------------------------
+//
+// INPUT: text rides ONE native TextEncoder.encodeInto (emscripten's
+// lengthBytesUTF8 + stringToUTF8 were two per-character JS loops —
+// 74% of the lane's self time, 800 of its 1100 us on the 186 KB users
+// document); UTF-8 bytes ride one HEAPU8.set (no encode at all); the
+// shim's owned twin retains the host's buffer as the tape's source
+// copy (no wasm-side memcpy). STRINGS: strings() decodes the source
+// ONCE and slices (the string door's own text is sliced without any
+// decode); stringAt(i) decodes one span on demand. The two new exports
+// ride the capability probe (the CBOR precedent): an older dist keeps
+// parsing through the copying twin and refuses strings() by name.
+
+const TAPE_SRC_OK = await (async () => {
+  const { wasmModule } = await import("../src/index.js");
+  try {
+    const m = await wasmModule();
+    return typeof m._yeptris_wasm_tape_source === "function" &&
+      typeof m._yeptris_wasm_tape_parse_owned === "function";
+  } catch {
+    return false;
+  }
+})();
+const TAPE_SRC_SKIP = !TAPE_SRC_OK &&
+  "the loaded wasm predates the #78 doors (capability probe — rebuild with build.sh)";
+
+// a non-ASCII document with every UTF-8 width: 2-byte (é), a surrogate
+// pair (😀, 4 bytes / 2 units), 3-byte CJK, and escapes
+const NON_ASCII = '{"k":"é😀汉字\\n\\u00e9","list":["日","😀","x"],"tail":"end"}';
+const NON_ASCII_STRS = ["k", "é😀汉字\né", "list", "日", "😀", "x", "tail", "end"];
+
+test("tape: the text crossing carries every UTF-8 width byte-exact (#78)", async () => {
+  const { parseJsonTape, TAPE_KINDS } = await import("../src/index.js");
+  const tape = await parseJsonTape(NON_ASCII);
+  const cols = tape.columns();
+  // the spans are BYTE offsets into the UTF-8 wire: "é" is 2 bytes,
+  // the emoji 4, each CJK char 3 — the key "k" sits at byte 2, its
+  // value at byte 6 and spans 2+4+6+2+6 = 20 bytes
+  assert.equal(cols.offs[2], 2);
+  assert.equal(cols.lens[2], 1);
+  assert.equal(cols.offs[3], 6);
+  assert.equal(cols.lens[3], 20);
+  assert.equal(cols.kinds[3], TAPE_KINDS.str);
+  assert.equal(tape._srcLen, new TextEncoder().encode(NON_ASCII).length);
+  tape.free();
+});
+
+test("tape: the bytes door rides Uint8Array/Buffer/ArrayBuffer/DataView/typed views; strings still ride",
+  async () => {
+    const { parseJsonTape, parseJsonTapeSync, init } = await import("../src/index.js");
+    const src = '{"a":"hi","n":2.5,"u":[1,2]}';
+    const viaText = await parseJsonTape(src);
+    const want = viaText.columns();
+    const wantStrs = viaText.strings();
+    const wantNums = viaText.convert();
+    viaText.free();
+    const u8 = new TextEncoder().encode(src);
+    const ab = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+    // a view at a byte OFFSET over a larger buffer: the door reads the
+    // view's own bytes, never the whole backing buffer
+    const padded = new Uint8Array(ab.byteLength + 8);
+    padded.set(new Uint8Array(ab), 4);
+    const inputs = [
+      u8,
+      Buffer.from(src), // fs hands these out
+      ab,
+      new DataView(ab),
+      new DataView(padded.buffer, 4, ab.byteLength),
+      new Uint8Array(padded.buffer, 4, ab.byteLength),
+      new Uint8ClampedArray(padded.buffer, 4, ab.byteLength),
+      padded.subarray(4, 4 + ab.byteLength),
+    ];
+    for (const input of inputs) {
+      const tape = await parseJsonTape(input);
+      const cols = tape.columns();
+      assert.deepEqual(Array.from(cols.kinds), Array.from(want.kinds));
+      assert.deepEqual(Array.from(cols.offs), Array.from(want.offs));
+      assert.deepEqual(Array.from(cols.lens), Array.from(want.lens));
+      assert.deepEqual(tape.strings(), wantStrs);
+      assert.deepEqual(tape.convert(), wantNums);
+      tape.free();
+    }
+    // bytes are not text and text is not bytes: numbers, null, undefined
+    // are refused by name; malformed BYTES raise the parse error
+    await assert.rejects(() => parseJsonTape(42), TypeError);
+    await assert.rejects(() => parseJsonTape(null), TypeError);
+    await assert.rejects(() => parseJsonTape(undefined), TypeError);
+    await assert.rejects(
+      () => parseJsonTape(new Uint8Array([0x7b, 0x22, 0x61, 0x22, 0x3a])),
+      (e) => e.name === "YamlError" && /byte/.test(e.message));
+    await init();
+    const sync = parseJsonTapeSync(u8);
+    assert.deepEqual(sync.convert(), wantNums);
+    sync.free();
+  });
+
+test("tape: the bytes door decodes non-ASCII bytes like the text door", async () => {
+  const { parseJsonTape } = await import("../src/index.js");
+  // one live tape at a time (the retained-state law): read each tape
+  // fully before the next parse
+  const viaBytes = await parseJsonTape(new TextEncoder().encode(NON_ASCII));
+  const bytesStrs = viaBytes.strings();
+  const bytesOffs = Array.from(viaBytes.columns().offs);
+  viaBytes.free();
+  const viaText = await parseJsonTape(NON_ASCII);
+  assert.deepEqual(bytesStrs, NON_ASCII_STRS);
+  assert.deepEqual(viaText.strings(), NON_ASCII_STRS);
+  assert.deepEqual(bytesOffs, Array.from(viaText.columns().offs));
+  viaText.free();
+});
+
+test("tape strings(): dense in tape order, keys and values, escapes unescaped",
+  async () => {
+    const { parseJsonTape, TAPE_KINDS } = await import("../src/index.js");
+    const src = '{"a":"hi","e":"q\\"\\\\\\b\\f\\n\\r\\t\\/\\u0041\\ud83d\\ude00",' +
+      '"plain":"no escapes","empty":"","n":1,"b":true,"z":null}';
+    const tape = await parseJsonTape(src);
+    const cols = tape.columns();
+    const strs = tape.strings();
+    assert.deepEqual(strs, [
+      "a", "hi", "e", 'q"\\\b\f\n\r\t/A😀', "plain", "no escapes", "empty", "", "n", "b", "z",
+    ]);
+    // the j-th str record IS strings[j]: cross-check the batch against
+    // the lazy door for every str record
+    let j = 0;
+    for (let i = 0; i < cols.kinds.length; i++) {
+      if (cols.kinds[i] !== TAPE_KINDS.str) continue;
+      assert.equal(strs[j], tape.stringAt(i), `record ${i}`);
+      j++;
+    }
+    assert.equal(j, strs.length);
+    tape.free();
+    // the same cross-check walks the non-ASCII byte->unit mapping
+    const wide = await parseJsonTape(NON_ASCII);
+    const wcols = wide.columns();
+    const wstrs = wide.strings();
+    let k = 0;
+    for (let i = 0; i < wcols.kinds.length; i++) {
+      if (wcols.kinds[i] !== TAPE_KINDS.str) continue;
+      assert.equal(wstrs[k], wide.stringAt(i), `record ${i}`);
+      k++;
+    }
+    assert.equal(k, wstrs.length);
+    wide.free();
+  });
+
+test("tape stringAt(i): the lazy door names its refusals", async () => {
+  const { parseJsonTape, TAPE_KINDS } = await import("../src/index.js");
+  // records: doc, map-open, "a", "hi", "n", 2.5, close
+  const tape = await parseJsonTape('{"a":"hi","n":2.5}');
+  assert.equal(tape.stringAt(2), "a");
+  assert.equal(tape.stringAt(3), "hi");
+  assert.equal(tape.stringAt(4), "n");
+  for (const i of [0, 1, 5, 6]) {
+    assert.throws(() => tape.stringAt(i), (e) => e.name === "RangeError" && /not a str record/.test(e.message), `record ${i}`);
+  }
+  for (const i of [7, 100, -1, 1.5, NaN, "3"]) {
+    assert.throws(() => tape.stringAt(i), RangeError, `index ${i}`);
+  }
+  assert.equal(tape.columns().kinds[5], TAPE_KINDS.float);
+  tape.free();
+  assert.throws(() => tape.stringAt(2), /freed/);
+  const stale = await parseJsonTape('{"x":"y"}');
+  const newer = await parseJsonTape('{"x":"z"}');
+  assert.throws(() => stale.strings(), /stale/);
+  assert.throws(() => stale.stringAt(2), /stale/);
+  assert.equal(newer.strings()[1], "z");
+  newer.free();
+  assert.throws(() => newer.strings(), /freed/);
+  assert.throws(() => newer.stringAt(2), /freed/);
+});
+
+test("tape: the owned twin retains the host buffer — no heap growth, the error path frees too",
+  { skip: TAPE_SRC_SKIP },
+  async () => {
+    const { parseJsonTape, wasmModule } = await import("../src/index.js");
+    const m = await wasmModule(); // THE instance every face shares
+    // a document large enough that a leaked buffer per parse (the
+    // lane's own pattern: no free, the next parse releases) would
+    // grow the heap by hundreds of pages over 300 parses
+    const big = JSON.stringify({
+      users: Array.from({ length: 800 }, (_, i) => ({ id: i, name: `User ${i}`, email: `u${i}@example.com` })),
+    });
+    for (let i = 0; i < 10; i++) await parseJsonTape(big);
+    const before = m.HEAPU8.length;
+    for (let i = 0; i < 300; i++) await parseJsonTape(big);
+    assert.equal(m.HEAPU8.length, before, "the heap grew across parses (the retained buffer leaks)");
+    for (let i = 0; i < 300; i++) await assert.rejects(() => parseJsonTape(big.slice(0, -40)));
+    assert.equal(m.HEAPU8.length, before, "the heap grew across failed parses (the owned buffer leaks on error)");
+    for (let i = 0; i < 300; i++) await parseJsonTape(new TextEncoder().encode(big));
+    assert.equal(m.HEAPU8.length, before, "the heap grew across bytes-door parses");
+    const live = await parseJsonTape('{"a":1}');
+    assert.notEqual(m._yeptris_wasm_tape_source(), 0, "no retained source span on a live tape");
+    live.free();
+    assert.equal(m._yeptris_wasm_tape_source(), 0, "the source span outlived free()");
+    // the retained span IS the document: the strings door reads it
+    // ({"k":"v"} — the value byte sits at offset 6)
+    const t = await parseJsonTape('{"k":"v"}');
+    const p = m._yeptris_wasm_tape_source();
+    assert.equal(String.fromCharCode(m.HEAPU8[p + 6]), "v");
+    t.free();
+  });
+
+test("tape: the capability probe — an older dist parses through the copying twin, strings() names the way out",
+  async () => {
+    const { parseJsonTape, wasmModule } = await import("../src/index.js");
+    const m = await wasmModule();
+    const owned = m._yeptris_wasm_tape_parse_owned;
+    const source = m._yeptris_wasm_tape_source;
+    try {
+      delete m._yeptris_wasm_tape_parse_owned;
+      delete m._yeptris_wasm_tape_source;
+      const tape = await parseJsonTape('{"k":[1,2]}');
+      assert.deepEqual(tape.convert(), { ints: [1, 2], floats: [] });
+      assert.equal(tape.columns().offs.length, tape.count);
+      assert.throws(() => tape.strings(), /rebuilt with build\.sh/);
+      assert.throws(() => tape.stringAt(2), /rebuilt with build\.sh/);
+      tape.free();
+      // a failed parse on the copying twin frees the host buffer (no
+      // double free, no leak)
+      const before = m.HEAPU8.length;
+      for (let i = 0; i < 50; i++) await assert.rejects(() => parseJsonTape('{"a":'));
+      assert.equal(m.HEAPU8.length, before);
+    } finally {
+      m._yeptris_wasm_tape_parse_owned = owned;
+      m._yeptris_wasm_tape_source = source;
+    }
+  });
+
+test("tape: the built dist carries the #78 doors (owned twin + source span)",
+  { skip: TAPE_SRC_SKIP },
+  async () => {
+    const factory = (await import("../dist/yeptris.mjs")).default;
+    const m = await factory();
+    for (const fn of ["_yeptris_wasm_tape_parse_owned", "_yeptris_wasm_tape_source"]) {
+      assert.equal(typeof m[fn], "function", `${fn} must be exported`);
+    }
+  });
+
+test("tape: the byte->unit walk lands every UTF-8 width, both doors, escapes included",
+  { skip: TAPE_SRC_SKIP },
+  async () => {
+    const { parseJsonTape } = await import("../src/index.js");
+    // NON_ASCII's value span is 20 BYTES (2+4+3+3+2+6) from byte 6 but
+    // 13 UTF-16 UNITS from unit 6: every value AFTER a multi-byte char
+    // must still land — "list" sits 11 units earlier than its byte offset
+    const viaText = await parseJsonTape(NON_ASCII);
+    assert.deepEqual(viaText.strings(), NON_ASCII_STRS);
+    viaText.free();
+    const viaBytes = await parseJsonTape(new TextEncoder().encode(NON_ASCII));
+    assert.deepEqual(viaBytes.strings(), NON_ASCII_STRS);
+    viaBytes.free();
+    // a wider document: 2-, 3- and 4-byte chars, an escape after them
+    const wide = '{"a":"é","b":["😀","汉","x\\n\\u00e9"],"c":"tail\\t"}';
+    const t2 = await parseJsonTape(wide);
+    assert.deepEqual(t2.strings(), ["a", "é", "b", "😀", "汉", "x\né", "c", "tail\t"]);
+    t2.free();
+    const t3 = await parseJsonTape(new TextEncoder().encode(wide));
+    assert.deepEqual(t3.strings(), ["a", "é", "b", "😀", "汉", "x\né", "c", "tail\t"]);
+    t3.free();
+    // lone high-surrogate text (malformed JS): TextEncoder writes U+FFFD
+    // to the wire (the WHATWG law), so the engine sees well-formed UTF-8
+    // and the bytes door answers U+FFFD
+    const lone = await parseJsonTape(new TextEncoder().encode('{"k":"a\uD800b"}'));
+    assert.deepEqual(lone.strings(), ["k", "a�b"]);
+    lone.free();
+  });
+
+test("tape: the bundle budget holds after the #78 doors", async () => {
+  // the two doors are glue-only (no engine source rides them): the
+  // delta over 0.6.104's 355273 bytes is the wrappers
+  const { readFileSync } = await import("node:fs");
+  const size = readFileSync(new URL("../dist/yeptris.wasm", import.meta.url)).length;
+  assert.ok(size < 1024 * 1024, `wasm bundle ${size} bytes exceeds the 1 MiB budget`);
+});
+
+test("tape: an exhausted heap refuses the input instead of writing through address 0",
+  async () => {
+    const { parseJsonTape, load, loadCbor, wasmModule } = await import("../src/index.js");
+    const m = await wasmModule();
+    const real = m._malloc;
+    try {
+      m._malloc = () => 0; // what an exhausted wasm heap answers
+      await assert.rejects(() => parseJsonTape('{"a":1}'), (e) => e.name === "RangeError" && /heap is exhausted/.test(e.message));
+      await assert.rejects(() => parseJsonTape(new Uint8Array([0x31])), RangeError);
+      await assert.rejects(() => load("a: 1\n"), RangeError); // every text face rides the crossing
+      if (!CBOR_SKIP) await assert.rejects(() => loadCbor(new Uint8Array([1])), RangeError);
+    } finally {
+      m._malloc = real;
+    }
+    // the module is intact: the next parses answer normally
+    assert.deepEqual((await load("a: 1\n")), { a: 1 });
+    const t = await parseJsonTape('{"k":"v"}');
+    assert.deepEqual(t.strings(), ["k", "v"]);
+    t.free();
+  });
+
 // ---- the CBOR face (cbor.h; RFC 8949; issue #70) -------------------------
 //
 // The binary face, the wasm twin of the ruby `Yeptris::CBOR` / py

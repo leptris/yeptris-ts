@@ -151,6 +151,13 @@ export declare function compilePlan(spec: object | string): Promise<Plan>;
 
 // ---- the tape face (tape.h; the columnar JSON parse) -------------------
 
+/** Already-encoded UTF-8 bytes: Uint8Array (a fs Buffer rides it),
+ * ArrayBuffer, or any typed array / DataView view over them — the
+ * input door that skips the encode entirely (strings are not bytes:
+ * encode once with TextEncoder, or take the string door the face
+ * offers). */
+export type Bytes = Uint8Array | ArrayBuffer | ArrayBufferView;
+
 /** The tape record kinds (tape.h's YEP_T_*, ABI-pinned). `kinds` in
  * JsonTape.columns() answers these raw bytes. */
 export const TAPE_KINDS: Readonly<{
@@ -189,6 +196,16 @@ export declare class JsonTape {
   /** The three parallel columns, materialized and copied out of the
    *  heap. */
   columns(): TapeColumns;
+  /** Every str record's value, decoded and unescaped — dense, one
+   *  entry per str record in tape order (keys and values both: a
+   *  mapping's key precedes its value; walk `columns().kinds` to place
+   *  them). One batched decode of the source, never one per value;
+   *  the string door's own text is sliced without any decode. */
+  strings(): string[];
+  /** The str record at record index `i`, its value decoded on demand
+   *  (the lazy door: no whole-document decode, no array). Throws
+   *  RangeError unless `i` names a str record. */
+  stringAt(i: number): string;
   /** Convert the number records in `[from, to)` (record indices;
    *  defaults convert every number record): DENSE answers in tape
    *  order — the INT records' converted values and the FLOAT records'
@@ -204,16 +221,18 @@ export declare class JsonTape {
 
 /** Parse strict JSON into the columnar tape (tape.h): one record per
  * token, no DOM — the simdjson-class materialization. Scalar roots
- * ride (a single record after the boundary). Throws YamlError with
- * line/column on malformed input (the strict route validates the
- * number grammar at parse). */
-export declare function parseJsonTape(json: string): Promise<JsonTape>;
+ * ride (a single record after the boundary). The document arrives as
+ * a string (encoded once, natively) or as UTF-8 bytes (no encode at
+ * all; the spans `columns()` answers index those bytes). Throws
+ * YamlError with line/column on malformed input (the strict route
+ * validates the number grammar at parse). */
+export declare function parseJsonTape(json: string | Bytes): Promise<JsonTape>;
 
 // ---- the CBOR face (cbor.h; RFC 8949) -----------------------------------
 
 /** CBOR input: bytes only — CBOR carries every byte value (NULs
  * included), so strings are refused rather than silently UTF-8'd. */
-export type CborBytes = Uint8Array | ArrayBuffer | ArrayBufferView;
+export type CborBytes = Bytes;
 
 /** loadCbor's options door: the engine's decode flags. Unknown or
  * mistyped options throw TypeError (the dump precedent). */
@@ -494,8 +513,9 @@ export declare function compileSchemaSync(jsonSchema: object | string): Schema;
 /** compilePlan's Sync twin. Throws unless the module is initialized. */
 export declare function compilePlanSync(spec: object | string): Plan;
 
-/** parseJsonTape's Sync twin. Throws unless the module is initialized. */
-export declare function parseJsonTapeSync(json: string): JsonTape;
+/** parseJsonTape's Sync twin (string or UTF-8 bytes input). Throws
+ *  unless the module is initialized. */
+export declare function parseJsonTapeSync(json: string | Bytes): JsonTape;
 
 /** loadCbor's Sync twin. Throws unless the module is initialized. */
 export declare function loadCborSync(
