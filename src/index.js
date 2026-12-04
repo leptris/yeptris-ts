@@ -10,11 +10,52 @@
 // with its Sync twin through the *Core helpers below, so the two
 // postures cannot drift.
 
+// The text crossing: ONE native TextEncoder.encodeInto into a 3n+1
+// heap span. UTF-8 needs at most 3 bytes per UTF-16 code unit (a BMP
+// unit is <= 3; a valid surrogate pair is 4 over 2 units), so a 3n
+// span never truncates and no sizing pass precedes the write. This
+// replaces emscripten's lengthBytesUTF8 + stringToUTF8 — two
+// per-character JS loops that priced at 74% of the tape lane's self
+// time and 800 us of its 1.1 ms on the 186 KB users document (#78;
+// encodeInto is 123 us, the bytes door below 3 us). Every text face
+// rides this one crossing. Lone surrogates (malformed JS text) encode
+// as U+FFFD — the WHATWG law every TextEncoder follows — where the
+// old loops wrote WTF-8 for the engine to reject.
+const encoder = new TextEncoder();
+// the tape face's strings door decodes with it (#78): ONE decode of
+// the whole source span, never one per value
+const decoder = new TextDecoder();
+
+/** A str record's RAW span (escapes untouched) -> its value: spans
+ * without a backslash (the common case) ARE the value; the rest carry
+ * well-formed JSON escapes (the strict route validated the string
+ * body), so the native JSON parser unescapes them. */
+function unescapeJson(raw) {
+  return raw.indexOf("\\") === -1 ? raw : JSON.parse(`"${raw}"`);
+}
+
 function cstr(mod, s) {
-  const bytes = mod.lengthBytesUTF8(s) + 1;
+  const cap = s.length * 3 + 1;
+  const ptr = heapAlloc(mod, cap);
+  // the heap view is fetched AFTER the malloc (it may grow the memory,
+  // and the heap views re-bind on growth)
+  const u8 = mod.HEAPU8;
+  const { written } = encoder.encodeInto(s, u8.subarray(ptr, ptr + cap));
+  u8[ptr + written] = 0; // the NUL the old crossing wrote after the span
+  return [ptr, written];
+}
+
+/** malloc on the module's heap, refusing the NULL an exhausted heap
+ * answers (writing an input through address 0 would corrupt the wasm
+ * stack bottom instead of failing). */
+function heapAlloc(mod, bytes) {
   const ptr = mod._malloc(bytes);
-  mod.stringToUTF8(s, ptr, bytes);
-  return [ptr, bytes - 1]; // bytes - 1: the NUL is ours, not the input's
+  if (ptr === 0) {
+    throw new RangeError(
+      `yeptris: the input needs a ${bytes}-byte wasm heap span and the ` +
+        "heap is exhausted — split the document");
+  }
+  return ptr;
 }
 
 function freeCstr(mod, ptr) {
@@ -1248,10 +1289,14 @@ export class JsonTape {
       "yeptris: build tapes with parseJsonTape(), not new JsonTape()");
   }
 
-  static _take(mod, seq) {
+  static _take(mod, seq, srcLen, srcText) {
     const t = Object.create(JsonTape.prototype);
     t._mod = mod;
     t._seq = seq; // the shim's retained-tape generation this answer is
+    t._srcLen = srcLen; // the input's byte count (the retained source span)
+    t._srcText = srcText; // the STRING door's own text, by reference —
+    // already decoded, so strings() never decodes it again (undefined
+    // on the bytes door: those decode from the heap once)
     t._freed = false;
     return t;
   }
@@ -1386,6 +1431,121 @@ export class JsonTape {
     }
   }
 
+  /** The source span the str records index: the retained bytes on the
+   * heap (a VIEW — it dies with the tape) and their text — the string
+   * door's own text by reference (already decoded; the tape keeps it
+   * alive), or for the bytes door ONE TextDecoder over the whole
+   * document (one native call beats one call per value by an order of
+   * magnitude). Internal to the two strings faces. */
+  _source(who) {
+    const probe = this._mod._yeptris_wasm_tape_source;
+    if (typeof probe !== "function") {
+      throw new Error(
+        `yeptris: ${who} needs a dist rebuilt with build.sh — the loaded ` +
+          "wasm predates the tape source door (stale artifact)");
+    }
+    const src = probe.call(this._mod);
+    if (src === 0) {
+      throw new Error(`yeptris: ${who} found no retained source span`);
+    }
+    const u8 = this._mod.HEAPU8;
+    const text = this._srcText !== undefined
+      ? this._srcText
+      : decoder.decode(u8.subarray(src, src + this._srcLen));
+    return { u8, src, text };
+  }
+
+  /** Every str record's VALUE, decoded and unescaped — dense, one
+   * entry per str record in tape order (keys and values both: a
+   * mapping's key precedes its value; walk `columns().kinds` to place
+   * them). The classic batch: the str spans index the source, so the
+   * values are slices of one decoded text (or of the string door's
+   * own text — no decode at all) instead of thousands of small
+   * decodes (2.7x the lane on the 15001-string users document). Byte
+   * offsets equal code-unit offsets for ASCII text (`text.length ===
+   * byteLen` settles it for free); otherwise one walk counts the
+   * UTF-8 continuation and 4-byte lead bytes in document order (spans
+   * are recorded in document order, so the walk never backtracks; a
+   * glue-side C walk measured within the band of this one and was
+   * dropped). The engine validated the UTF-8 (ill-formed input
+   * produces no tape), so the count is exact. Spans are RAW (escapes
+   * untouched): a value with a backslash unescapes through the native
+   * JSON parser. Opaque on a freed/stale tape. */
+  strings() {
+    this._requireLive("strings");
+    const m = this._mod;
+    if (m._yeptris_wasm_tape_columns() !== 0) {
+      throw new Error("yeptris: tape column materialization failed");
+    }
+    const count = m._yeptris_wasm_tape_count();
+    const { u8, src, text } = this._source("strings");
+    // VIEWS, not copies: read here, while the tape is live (columns()
+    // copies because its answer outlives the tape)
+    const kp = m._yeptris_wasm_tape_kinds();
+    const op = m._yeptris_wasm_tape_offs() >> 2;
+    const lp = m._yeptris_wasm_tape_lens() >> 2;
+    const u32 = m.HEAPU32;
+    const ascii = text.length === this._srcLen;
+    let b = 0; // the walk's cursor
+    let shift = 0; // bytes minus code units before the cursor
+    const out = [];
+    for (let i = 0; i < count; i++) {
+      if (u8[kp + i] !== TAPE_KINDS.str) continue;
+      let o = u32[op + i];
+      let l = u32[lp + i];
+      if (!ascii) {
+        while (b < o) {
+          const c = u8[src + b++];
+          if (c >= 0x80 && c < 0xC0) shift++; // a continuation byte
+          else if (c >= 0xF0) shift--; // a 4-byte char: one point, two units
+        }
+        const before = shift;
+        const end = o + l;
+        while (b < end) {
+          const c = u8[src + b++];
+          if (c >= 0x80 && c < 0xC0) shift++;
+          else if (c >= 0xF0) shift--;
+        }
+        o -= before;
+        l -= shift - before;
+      }
+      out.push(unescapeJson(text.slice(o, o + l)));
+    }
+    return out;
+  }
+
+  /** The str record at record index `i`, its value decoded — the lazy
+   * door for a consumer that reads few of the values: no whole-document
+   * decode, no array; the one span decodes on demand (ASCII text from
+   * the string door is a slice). Throws RangeError unless `i` names a
+   * str record. Opaque on a freed/stale tape. */
+  stringAt(i) {
+    this._requireLive("stringAt");
+    const m = this._mod;
+    const count = m._yeptris_wasm_tape_count();
+    if (!Number.isInteger(i) || i < 0 || i >= count) {
+      throw new RangeError(
+        `yeptris: stringAt(${i}) is not a record index (the tape holds ` +
+          `${count} records)`);
+    }
+    if (m._yeptris_wasm_tape_columns() !== 0) {
+      throw new Error("yeptris: tape column materialization failed");
+    }
+    const kp = m._yeptris_wasm_tape_kinds();
+    if (m.HEAPU8[kp + i] !== TAPE_KINDS.str) {
+      throw new RangeError(
+        `yeptris: stringAt(${i}) — record ${i} is not a str record`);
+    }
+    const u32 = m.HEAPU32;
+    const o = u32[(m._yeptris_wasm_tape_offs() >> 2) + i];
+    const l = u32[(m._yeptris_wasm_tape_lens() >> 2) + i];
+    const { u8, src, text } = this._source("stringAt");
+    const raw = text.length === this._srcLen
+      ? text.slice(o, o + l)
+      : decoder.decode(u8.subarray(src + o, src + o + l));
+    return unescapeJson(raw);
+  }
+
   /** Releases the retained tape and its input copy. Idempotent;
    * afterwards reuse throws. */
   free() {
@@ -1396,29 +1556,50 @@ export class JsonTape {
 }
 
 function parseJsonTapeCore(mod, json) {
-  const [ptr, len] = cstr(mod, json);
+  // the two input doors: text crosses through the one-encodeInto
+  // cstr(); bytes (already UTF-8 — a file read as a Buffer, a fetch
+  // body, a TextEncoder the caller ran once) cross through one
+  // HEAPU8.set and skip the encode entirely (#78: 123 us -> 3 us on
+  // the 186 KB users document)
+  const [ptr, len] = typeof json === "string"
+    ? cstr(mod, json)
+    : bytesIn(mod, json, "parseJsonTape", "JSON bytes");
+  // the OWNED twin (a dist with #78's shim) retains the host's buffer
+  // as the tape's source copy — no second crossing; the copying twin
+  // (an older dist) copies it and the host frees. The capability
+  // probe law: never a hard requirement.
+  const owned = typeof mod._yeptris_wasm_tape_parse_owned === "function";
   try {
-    const st = mod._yeptris_wasm_tape_parse(ptr, len);
+    const st = owned
+      ? mod._yeptris_wasm_tape_parse_owned(ptr, len)
+      : mod._yeptris_wasm_tape_parse(ptr, len);
     if (st !== 0) {
       throw new YamlError(
         mod.UTF8ToString(mod._yeptris_wasm_last_error()),
         mod._yeptris_wasm_last_error_line(),
         mod._yeptris_wasm_last_error_column());
     }
-    return JsonTape._take(mod, mod._yeptris_wasm_tape_seq());
+    return JsonTape._take(
+      mod, mod._yeptris_wasm_tape_seq(), len,
+      typeof json === "string" ? json : undefined);
   } finally {
-    freeCstr(mod, ptr);
+    if (!owned) {
+      freeCstr(mod, ptr); // the owned twin consumed the buffer
+    }
   }
 }
 
 /** Parse strict JSON into the columnar tape (tape.h): one record per
  * token, no DOM — the simdjson-class materialization. Scalar roots
- * ride (a single record after the boundary). Throws YamlError with
- * line/column on malformed input — the strict route validates the
- * number grammar at parse, so a malformed span never reaches the
- * tape (the lenient route's deferred numbers are an engine door this
- * face does not open; convert remains the authority for `num`
- * records). */
+ * ride (a single record after the boundary). `json` is the document
+ * as a string (encoded once, natively) or as UTF-8 BYTES —
+ * Uint8Array/ArrayBuffer/any typed array or DataView view (a Buffer
+ * from fs, a Response body: no encode at all; the spans `columns()`
+ * answers index these bytes). Throws YamlError with line/column on
+ * malformed input — the strict route validates the number grammar at
+ * parse, so a malformed span never reaches the tape (the lenient
+ * route's deferred numbers are an engine door this face does not
+ * open; convert remains the authority for `num` records). */
 export async function parseJsonTape(json) {
   const m = await mod();
   return parseJsonTapeCore(m, json);
@@ -1465,11 +1646,12 @@ function cborProbe(mod, who) {
   }
 }
 
-/** Copies CBOR bytes onto the heap: a raw (ptr, len) span, never the
- * text route. Accepts Uint8Array/ArrayBuffer/any typed array or
- * DataView view; a string is refused (strings are not bytes — the
- * caller encodes their text first). */
-function bytesIn(mod, input, who) {
+/** Copies bytes onto the heap: a raw (ptr, len) span, never the text
+ * route (CBOR; the tape face's bytes door). Accepts Uint8Array/
+ * ArrayBuffer/any typed array or DataView view; a string is refused
+ * (strings are not bytes — the caller encodes their text first, or
+ * takes the string door the face offers). */
+function bytesIn(mod, input, who, kind = "CBOR bytes") {
   let view;
   if (input instanceof ArrayBuffer) {
     view = new Uint8Array(input);
@@ -1478,10 +1660,10 @@ function bytesIn(mod, input, who) {
   }
   if (view === undefined) {
     throw new TypeError(
-      `yeptris: ${who} takes CBOR bytes (Uint8Array, ArrayBuffer, or a ` +
+      `yeptris: ${who} takes ${kind} (Uint8Array, ArrayBuffer, or a ` +
         `typed array / DataView view) — not ${typeof input}`);
   }
-  const ptr = mod._malloc(view.byteLength > 0 ? view.byteLength : 1);
+  const ptr = heapAlloc(mod, view.byteLength > 0 ? view.byteLength : 1);
   // the view is fetched AFTER the malloc (it may grow the memory, and
   // the heap views re-bind on growth)
   mod.HEAPU8.set(view, ptr);

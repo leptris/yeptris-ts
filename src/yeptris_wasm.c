@@ -1081,6 +1081,48 @@ int yeptris_wasm_tape_parse(const char *data, size_t len) {
 EMSCRIPTEN_KEEPALIVE
 unsigned yeptris_wasm_tape_seq(void) { return g_tp_seq; }
 
+/* The OWNED twin (yeptris-ts#78): the host's malloc'd input becomes
+ * the retained source copy DIRECTLY — the engine only borrows the
+ * buffer (tape.h), so the copying twin's malloc + memcpy of the whole
+ * document was a second crossing of the same bytes. Ownership passes
+ * on EVERY outcome: a parse error frees the buffer here, so the host
+ * never frees what it handed over (it allocated it with this
+ * module's malloc — one allocator, one free). The string face's
+ * TextEncoder span and the bytes face's HEAPU8.set span both ride
+ * this door; the host probes for the export and falls back to the
+ * copying twin on an older dist. */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_tape_parse_owned(char *data, size_t len) {
+    if (g_tp_live) { /* defensive: the previous tape was not freed */
+        yeptris_tape_free(&g_tp);
+        g_tp_live = 0;
+    }
+    free(g_tp_buf);
+    g_tp_buf = data;
+    if (g_tp_buf == NULL) {
+        capture_plain("tape allocation failed");
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    YeptrisStatus st = yeptris_parse_json_tape(g_tp_buf, len, &g_tp);
+    if (st != YEPTRIS_OK) {
+        capture_error();
+        free(g_tp_buf);
+        g_tp_buf = NULL;
+        return (int)st;
+    }
+    g_tp_live = 1;
+    g_tp_seq++;
+    return YEPTRIS_OK;
+}
+
+/* The retained source span — the bytes the str records' offs/lens
+ * index (the owned twin's buffer or the copying twin's copy). The
+ * host's strings face decodes every str value from it in ONE pass
+ * (#78); NULL when no tape is live. The span dies with the tape
+ * (free / the next parse) — the host slices it while live. */
+EMSCRIPTEN_KEEPALIVE
+const char *yeptris_wasm_tape_source(void) { return g_tp_live ? g_tp_buf : NULL; }
+
 EMSCRIPTEN_KEEPALIVE
 int yeptris_wasm_tape_count(void) { return g_tp_live ? (int)g_tp.count : 0; }
 
