@@ -314,8 +314,12 @@ export declare function isValid(
  * (the engine's canonical JSON, JSON.parse'd). Throws YamlError with
  * line/column on malformed input. A multi-document stream answers
  * with the FIRST document; every document comes from loadAll.
- * options arms a validation gate (validate BEFORE loading): with
- * diagnostics the load raises ValidationError; with `collect: true`
+ *
+ * Strict-JSON text answers through V8's own JSON.parse — the same tree,
+ * key order included (JSON is a subset of YAML 1.2, and nothing crossing
+ * the wasm boundary builds JavaScript values faster than the native
+ * parser). options arms a validation gate (validate BEFORE loading):
+ * with diagnostics the load raises ValidationError; with `collect: true`
  * it answers a LoadCollectResult instead. */
 export declare function load(
   yaml: string,
@@ -324,7 +328,8 @@ export declare function load(
 
 /** Parse a multi-document YAML stream and return EVERY document as a
  * JavaScript value, in stream order. An empty or comment-only stream
- * answers []. options arms a whole-stream validation gate that runs
+ * answers []. A strict-JSON text is one document (JSON has no document
+ * markers). options arms a whole-stream validation gate that runs
  * BEFORE the parse and raises ValidationError carrying the whole
  * report (collect rides load() only). Throws YamlError with
  * line/column on malformed input. */
@@ -333,7 +338,14 @@ export declare function loadAll(
   options?: ValidateOptions,
 ): Promise<unknown[]>;
 
-/** Parse YAML text and return the engine's canonical JSON string. */
+/** Parse YAML text and return it as byte-minimal JSON: no padding space
+ * after ':' and none between members, no trailing newline —
+ * JSON.stringify's shape. Strict-JSON text answers its own compact form
+ * (the document's spelling with the insignificant whitespace removed);
+ * anything else is the engine's compact render (a float keeps the
+ * engine's shortest spelling there). Throws YamlError with
+ * line/column on malformed input. A multi-document stream answers with
+ * the FIRST document. */
 export declare function loadJSON(yaml: string): Promise<string>;
 
 /** One normalized parse event (the recorder's bulk drain). Absent
@@ -430,22 +442,35 @@ export declare function eachDocument(
  * yeptris_emit_options). `indent` and `flowLevel` have no engine
  * option — the block indent is fixed at 2 and there is no flow-level
  * override — so they are not in the surface rather than silently
- * ignored. */
+ * ignored (`flow` is the whole-document form: js-yaml's `flowLevel: 0`
+ * is `flow: true`, its `-1` the default). */
 export interface DumpOptions {
-  /** Fold flow collections once the current line exceeds this column
-   *  (the engine's best_width; the emitter wraps after a value).
-   *  Default: the engine default (80). -1 disables folding. */
+  /** Every collection renders FLOW, keys and strings double-quoted —
+   *  the output the default answered before #86 (js-yaml's
+   *  `flowLevel: 0`). Default false: BLOCK style, js-yaml's shape. */
+  flow?: boolean;
+  /** The fold column (the engine's best_width). In flow, collections
+   *  fold once the current line exceeds it; in block, it is the fold
+   *  column of long plain and single-quoted scalars. Default: the
+   *  engine default (80). -1 disables folding. */
   lineWidth?: number;
   /** The engine's fixed form: flow collections, quoted strings, typed
    *  words, shortest floats — a parse of the output re-serializes
-   *  byte-identically. Default: false (the recorded-style fidelity
-   *  mode). */
+   *  byte-identically. Default: false. */
   canonical?: boolean;
 }
 
 /** Convert JSON text (or any JSON-serializable value) to the engine's
- * byte-stable YAML. Throws TypeError on an unsupported or mistyped
- * option. */
+ * byte-stable YAML, in BLOCK style by default (#86 — js-yaml's shape:
+ * `name: yeptris`, sequences at the parent's column, empty collections
+ * inline). A JavaScript value crosses as JSON.stringify's text, so
+ * toJSON/`undefined`/cycle semantics stay V8's; a string dumps PLAIN
+ * exactly when it re-parses as the same string (the engine's resolver
+ * decides — a typed word like "true" or "0x1F" takes single quotes),
+ * line breaks answer a literal block, and what cannot ride one takes
+ * double quotes. Text that is YAML rather than JSON rides the fidelity
+ * door instead, as before. Throws TypeError on an unsupported or
+ * mistyped option. */
 export declare function dump(
   json: string | unknown,
   options?: DumpOptions,
@@ -480,7 +505,8 @@ export declare function loadAllSync(
   options?: ValidateOptions,
 ): unknown[];
 
-/** loadJSON's Sync twin. Throws unless the module is initialized. */
+/** loadJSON's Sync twin (byte-minimal JSON). Throws unless the module
+ * is initialized. */
 export declare function loadJSONSync(yaml: string): string;
 
 /** events' Sync twin. Throws unless the module is initialized. */

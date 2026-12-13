@@ -49,6 +49,24 @@ static void publish_out(char *out, size_t out_len) {
     g_out_len = out_len;
 }
 
+/* Every JSON answer this shim publishes is COMPACT (yeptris-ts#86 item
+ * 3): no padding space after ':' and none between members —
+ * yeptris_serialize_json_ex(compact = 1), the face the ruby gem's
+ * JSON.dump and the py binding's yeptris.json.dumps already ride —
+ * and no trailing newline (the engine's render closes with one; the
+ * JSON-input door answers the caller's own text, which carries none).
+ * JSON.stringify's and JSON.generate's shape, byte for byte. The
+ * spaced render cost +9.6% bytes on the audit's record-shaped corpora
+ * and those bytes crossed the boundary twice (the wasm write and the
+ * JS decode). JSON.parse answers the same value for either spelling. */
+static char *yw_json(YeptrisDocument doc, size_t *out_len) {
+    char *out = yeptris_serialize_json_ex(doc, out_len, 1);
+    if (out != NULL && *out_len > 0 && out[*out_len - 1] == '\n') {
+        out[--*out_len] = '\0'; /* the buffer is NUL-terminated past len */
+    }
+    return out;
+}
+
 /* ---- multi-document streams -------------------------------------------
  *
  * yeptris_parse returns the WHOLE stream as one document set (the DOM
@@ -232,7 +250,7 @@ static char *yw_serialize_rebuilt(yw_rec *r, size_t *out_len) {
     if (bst != YEPTRIS_OK) {
         return NULL;
     }
-    char *out = yeptris_serialize_json(b, out_len);
+    char *out = yw_json(b, out_len);
     yeptris_document_free(b);
     return out;
 }
@@ -271,7 +289,7 @@ static int yeptris_wasm_load_all_answer(YeptrisDocument doc, size_t count) {
     return YEPTRIS_OK;
 }
 
-/* YAML in -> canonical JSON out (yeptris_serialize_json). A
+/* YAML in -> canonical JSON out (the compact render — see yw_json). A
  * multi-document stream answers with the FIRST document — the json.h
  * contract; the emitter only writes dcount==1 forests directly, so
  * bigger streams re-type document 0 through the build API. An empty
@@ -287,7 +305,7 @@ int yeptris_wasm_load(const char *data, size_t len) {
     size_t out_len = 0;
     char *out = NULL;
     if (yeptris_document_count(doc) <= 1) {
-        out = yeptris_serialize_json(doc, &out_len);
+        out = yw_json(doc, &out_len);
         yeptris_document_free(doc);
     } else {
         yw_rec r;
@@ -338,6 +356,149 @@ int yeptris_wasm_load_all(const char *data, size_t len) {
     return rc;
 }
 
+/* ---- strict JSON in -> the same document, byte-minimal, out ---------------
+ *
+ * The JSON->JSON face (loadJSON on JSON text), and the one place the
+ * boundary beats V8's JSON.parse + JSON.stringify (yeptris-ts#86 item
+ * 1's dump lane): a document that is already JSON needs NO tree — its
+ * compact form is itself with the insignificant whitespace removed, a
+ * single linear pass. The DOM route this replaced (parse, then
+ * yeptris_serialize_json's 200k-node walk) measured 19 ms of the 29 ms
+ * round trip on the 2.3 MB audit fixture; the strict grammar walk is
+ * 2.8 ms of it.
+ *
+ * The ENGINE validates first (json.h: "an accepted input is guaranteed
+ * to be pure JSON" — the strict grammar is scan/json.c's one truth),
+ * so the scan below only ever sees well-formed text: a quote opens a
+ * string the grammar already closed, an escape's second byte is never
+ * a delimiter, and no control byte rides raw inside a string. Nothing
+ * is re-spelled — numbers and string escapes keep the document's own
+ * bytes — so the answer re-parses to exactly the input's value, and a
+ * text that carries no insignificant whitespace IS its own compact
+ * form: the door says so (-1) and publishes nothing, and the host
+ * answers the caller's own string.
+ *
+ * Statuses: YEPTRIS_OK (published), -1 (already compact), else the
+ * strict verdict's code — which the host treats as "not this door's
+ * input" and routes to the YAML engine (a JSON tree nesting past the
+ * strict reader's cap lands there too: 256 on the v0.6.110 engine). */
+
+/* Index of the first insignificant-whitespace byte (outside string
+ * literals); (size_t)-1 when the text carries none.
+ *
+ * The hot case is the answer "none" (an API body that is already
+ * minified): a per-byte loop cost ~3.5 ms of the 11 ms door on the 2.3
+ * MB audit fixture. The SWAR words skip eight bytes at a time wherever
+ * nothing interesting can hide — outside a string, a byte below 0x21
+ * (the four whitespace bytes; controls cannot occur there in validated
+ * JSON) or a quote; inside one, a quote or a backslash (the grammar
+ * already closed the literal and escaped nothing else). A window never
+ * skips past the byte it is looking for: that byte's own word trips
+ * the test, and the byte loop resumes from the window's start. */
+#define YW_ONES 0x0101010101010101ull
+#define YW_HIGH 0x8080808080808080ull
+#define YW_Q 0x2222222222222222ull    /* '"' */
+#define YW_BS 0x5c5c5c5c5c5c5c5cull   /* '\\' */
+#define YW_DEL 0x7f7f7f7f7f7f7f7full  /* 0x7F, the has-zero probe */
+/* nonzero when any byte of w is below n (n <= 128) — Bit Twiddling
+ * Hacks' hasless; bytes >= 0x80 never trip it */
+#define YW_HASLESS(w, n) (((w) - YW_ONES * (n)) & ~(w) & YW_HIGH)
+#define YW_HASZERO(w) (((w) - YW_ONES) & ~(w) & YW_HIGH)
+
+static size_t yw_json_ws_at(const char *p, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        if (len - i >= 8) {
+            uint64_t w;
+            memcpy(&w, p + i, 8);
+            if (YW_HASLESS(w, 0x21) == 0 && YW_HASZERO(w ^ YW_Q) == 0) {
+                i += 8;
+                continue;
+            }
+        }
+        char c = p[i];
+        if (c != '"') {
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                return i;
+            }
+            i++;
+            continue;
+        }
+        i++; /* inside the string literal: a quote closes it, a
+              * backslash's next byte is never either delimiter */
+        while (i < len) {
+            if (len - i >= 8) {
+                uint64_t w;
+                memcpy(&w, p + i, 8);
+                if (YW_HASZERO(w ^ YW_Q) == 0 && YW_HASZERO(w ^ YW_BS) == 0) {
+                    i += 8;
+                    continue;
+                }
+            }
+            c = p[i++];
+            if (c == '\\') {
+                i++;
+            } else if (c == '"') {
+                break;
+            }
+        }
+    }
+    return (size_t)-1;
+}
+
+/* Writes p's compact form into out (>= len bytes): out[0..from) is the
+ * caller's verbatim head copy, the walk resumes at the first
+ * insignificant byte. Returns the byte count written. */
+static size_t yw_json_compact_into(const char *p, size_t len, size_t from, char *out) {
+    size_t i = from;
+    size_t o = from;
+    while (i < len) {
+        char c = p[i];
+        if (c == '"') {
+            const char *s = p + i;
+            i++;
+            while (i < len && p[i] != '"') {
+                i += (p[i] == '\\') ? 2 : 1;
+            }
+            i++; /* the closing quote */
+            memcpy(out + o, s, (size_t)(p + i - s));
+            o += (size_t)(p + i - s);
+        } else if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+            out[o++] = c;
+            i++;
+        } else {
+            i++;
+        }
+    }
+    return o;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_json_compact(const char *data, size_t len) {
+    yeptris_json_tape tape;
+    memset(&tape, 0, sizeof tape);
+    YeptrisStatus st = yeptris_parse_json_tape(data, len, &tape);
+    if (st != YEPTRIS_OK) {
+        capture_error();
+        return (int)st;
+    }
+    /* the tape was the verdict only: no record is read (the columns
+     * stay unmaterialized; the walk below reads the source itself) */
+    yeptris_tape_free(&tape);
+    size_t ws = yw_json_ws_at(data, len);
+    if (ws == (size_t)-1) {
+        return -1; /* already its own compact form */
+    }
+    char *out = (char *)malloc(len); /* compaction only removes bytes */
+    if (out == NULL) {
+        capture_plain("json compaction failed");
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    memcpy(out, data, ws);
+    publish_out(out, yw_json_compact_into(data, len, ws, out));
+    return YEPTRIS_OK;
+}
+
 /* The dump-options face (emit.h's yeptris_emit_options): canonical
  * selects the engine's fixed form (flow collections, quoted strings,
  * typed words, shortest floats); best_width folds flow collections
@@ -379,6 +540,577 @@ int yeptris_wasm_dump_ex(const char *data, size_t len, int canonical, int best_w
 EMSCRIPTEN_KEEPALIVE
 int yeptris_wasm_dump(const char *data, size_t len) {
     return yeptris_wasm_dump_ex(data, len, 0, 0);
+}
+
+/* ---- JSON in -> BLOCK-style YAML out (yeptris-ts#86 item 2) ---------------
+ *
+ * A JavaScript value reaches this face as JSON text (the host runs
+ * JSON.stringify — the native wire, so toJSON/undefined/cycle semantics
+ * stay V8's), and JSON is flow YAML: a plain parse records every
+ * collection flow and every string double-quoted, and the fidelity
+ * emitter re-emits what the document recorded. That is why 0.6.110's
+ * dump answered `{"config": {"database": {"host": "localhost", ...`
+ * folded at width 80 — 2.7x js-yaml's bytes on the audit's large
+ * fixture — and no option could ask for block style: emit.h carries
+ * none (its style chooser is recorded-style driven, and the
+ * flowLevel knob is a documented omission).
+ *
+ * The build API is the door: yeptris_document_build ignores `style`
+ * for containers, so a document BUILT from build entries emits BLOCK
+ * collections — the same route the py binding's dumper takes. This
+ * walk re-types the parsed tree into entries and lets the engine
+ * emit; it decides exactly one thing the emitter cannot:
+ *
+ *   SCALAR STYLES. A JSON string arrives double-quoted and re-emits
+ *   in the block form: plain where it re-parses as the same string, a
+ *   literal block where it holds line breaks — the emitter's own
+ *   style route (writer.c sc_route) demotes whatever cannot ride that
+ *   form to single/double quotes. What the emitter canNOT decide is
+ *   TYPING: a plain `true` re-parses as a BOOL, and the RESOLVER's
+ *   verdict is the engine's. So every string whose first byte can
+ *   start a non-string core production is built PLAIN into a scratch
+ *   document and read back through yeptris_node_tag_id (public API,
+ *   one build for the whole tree); a non-STR verdict takes quotes.
+ *   The empty string takes quotes too (an empty plain emits as
+ *   nothing), and a byte the plain/single routes cannot spell raw —
+ *   the C0/C1 non-printables, CR, the BOM/LS/PS/noncharacter twins —
+ *   takes double quotes (yw_unprintable: the emitter's plain-safety
+ *   walk never sees them in a PARSED scalar and does not reject them,
+ *   and a built plain holding a line break takes a single-quoted
+ *   multiline route whose break carries no continuation indent).
+ *   Numbers and the three words stay PLAIN with their own bytes.
+ *
+ * The tree must BE the JSON wire for this to hold: a plain string, a
+ * single-quoted/block scalar, a tag, an anchor or an alias means the
+ * text was YAML (dump also accepts YAML text, undocumented) — the walk
+ * stops and the fidelity door above answers, byte-identical to 0.6.110.
+ * The strict-JSON reader parses first (2.4x cheaper than the YAML
+ * engine on JSON); its depth cap (256 on v0.6.110) sends deeper JSON
+ * to the YAML engine behind a lexical gate (yw_json_lexical), where
+ * the same shape check keeps the verdict. */
+
+typedef struct {
+    YeptrisBuildEntry *e;
+    size_t n, cap;
+    char *blob;
+    size_t blen, bcap;
+    size_t *cand; /* entry indices of the strings that may retype as plain */
+    size_t ncand, ccap;
+    int failed;      /* 0 ok, else the YeptrisStatus */
+    int json_shaped; /* 0: not a JSON wire — the fidelity door answers */
+} yw_blk;
+
+static void yw_blk_free(yw_blk *r) {
+    free(r->e);
+    free(r->blob);
+    free(r->cand);
+    r->e = NULL;
+    r->blob = NULL;
+    r->cand = NULL;
+}
+
+/* Per-depth child-handle scratch. The walk is depth-first, so exactly
+ * one container is active at each depth and one buffer per depth
+ * serves the whole tree with no per-container malloc (the
+ * multi-document door's flatten pays one per container). Released at
+ * the end of every call: nothing is retained past the answer. */
+#define YW_KIDS_SLOTS (YW_MAX_DEPTH + 2)
+static YeptrisNode *g_kids[YW_KIDS_SLOTS];
+static size_t g_kids_cap[YW_KIDS_SLOTS];
+static int g_kids_used;
+
+static void yw_kids_release(void) {
+    for (int i = 0; i < g_kids_used; i++) {
+        free(g_kids[i]);
+        g_kids[i] = NULL;
+        g_kids_cap[i] = 0;
+    }
+    g_kids_used = 0;
+}
+
+static int yw_blk_push(yw_blk *r, uint8_t op, uint8_t style, size_t off, uint32_t len) {
+    if (r->n == r->cap) {
+        size_t ncap = r->cap ? r->cap * 2 : 64;
+        YeptrisBuildEntry *ne = (YeptrisBuildEntry *)realloc(r->e, ncap * sizeof *ne);
+        if (ne == NULL) {
+            r->failed = YEPTRIS_ERROR_MEMORY;
+            return -1;
+        }
+        r->e = ne;
+        r->cap = ncap;
+    }
+    YeptrisBuildEntry *x = &r->e[r->n++];
+    x->op = op;
+    x->style = style;
+    x->reserved = 0;
+    x->off = (uint32_t)off;
+    x->len = len;
+    return 0;
+}
+
+static long yw_blk_blob(yw_blk *r, const char *p, size_t len) {
+    if (r->blen + len > UINT32_MAX) { /* blob offsets are 32-bit */
+        r->failed = YEPTRIS_ERROR_MEMORY;
+        return -1;
+    }
+    if (r->blen + len > r->bcap) {
+        size_t ncap = r->bcap ? r->bcap : 4096;
+        while (ncap < r->blen + len) {
+            ncap *= 2;
+        }
+        char *nb = (char *)realloc(r->blob, ncap);
+        if (nb == NULL) {
+            r->failed = YEPTRIS_ERROR_MEMORY;
+            return -1;
+        }
+        r->blob = nb;
+        r->bcap = ncap;
+    }
+    if (len > 0) {
+        memcpy(r->blob + r->blen, p, len);
+    }
+    long off = (long)r->blen;
+    r->blen += len;
+    return off;
+}
+
+/* Can this string start a non-string core production? resolve/core12.c's
+ * first-byte gate: digits, the signs, '.', the n/t/f word leads and
+ * '~' (a y-lead is a string there, so it never candidates).
+ *
+ * Past the gate, the core productions are spelled from ONE small
+ * alphabet (resolve/core12.c, yep_core12_plain's number path): digits
+ * and the signs; '.', e/E; the 0o/0x leads and the hex digits a-f; the
+ * letters of .inf/.nan; the letters of null/true/false. So a gated
+ * string carrying ANY other byte ("2023-01-02T00:00:00Z" has a 'Z',
+ * "1_000" an underscore) is a string by construction and skips the
+ * scratch build below. A superset test, never the verdict: what passes
+ * still asks the engine. '~' is the null word itself at length one. */
+static int yw_word_byte(unsigned char c) {
+    if (c >= '0' && c <= '9') {
+        return 1;
+    }
+    switch (c) {
+    case '+':
+    case '-':
+    case '.':
+    case 'e':
+    case 'E':
+    case 'o':
+    case 'O':
+    case 'x':
+    case 'X':
+    case 'i':
+    case 'I':
+    case 'n':
+    case 'N':
+    case 'f':
+    case 'F':
+    case 'a':
+    case 'A':
+    case 't':
+    case 'T':
+    case 'r':
+    case 'R':
+    case 'u':
+    case 'U':
+    case 'l':
+    case 'L':
+    case 's':
+    case 'S':
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int yw_may_retype(const char *p, size_t len) {
+    if (len == 0) {
+        return 0;
+    }
+    char c = p[0];
+    if (c == '~') {
+        return len == 1; /* the null word */
+    }
+    if (!((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'n' || c == 'N' ||
+          c == 't' || c == 'T' || c == 'f' || c == 'F')) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (!yw_word_byte((unsigned char)p[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Does this string carry a byte sequence the emitter's plain and
+ * single-quoted routes would write RAW though the grammar will not
+ * read it back as that character? YAML's c-printable set excludes the
+ * C0 controls (save tab, LF, CR), DEL and the C1 controls (save NEL);
+ * a CR is a line break on re-parse (it folds to a space in a quoted
+ * scalar) and a BOM, LS, PS and the noncharacters are their twins.
+ *
+ * The emitter's own demotion does NOT cover this for a BUILT document:
+ * yep_scan_plain_safe rejects breaks, tabs, blanks and indicators —
+ * bytes a PARSED scalar can never carry raw — so a plain scalar built
+ * with U+0001 inside is plain-safe by its walk and goes out raw
+ * (writer.c sc_route; py's dumper guards the same set host-side).
+ * Everything this answers 1 for takes double quotes, the only style
+ * that escapes. Valid UTF-8 is the wire's guarantee (the engine
+ * validated it), so the walk reads lead bytes without re-validation. */
+static int yw_unprintable(const char *p, size_t len) {
+    size_t i = 0;
+    /* The SWAR head: eight printable-ASCII bytes ([0x20, 0x7E] and
+     * nothing else) at a time — the bulk of every real document. The
+     * three tests are exact (checked over 20M+ words, every position
+     * pair): a byte below 0x20, a high bit, and DEL itself (the
+     * has-zero test on w ^ 0x7F — the first cut here missed it, and a
+     * DEL inside an 8-character string went out raw). The exact walk
+     * resumes at the first word that is not all-printable; every byte
+     * before it was ASCII, so it starts on a code point. */
+    while (len - i >= 8) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        if (YW_HASLESS(w, 0x20) != 0 || (w & YW_HIGH) != 0 || YW_HASZERO(w ^ YW_DEL) != 0) {
+            break;
+        }
+        i += 8;
+    }
+    for (; i < len; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c < 0x80) {
+            /* tab survives single quotes; LF is the multiline route */
+            if ((c < 0x20 && c != '\t' && c != '\n') || c == 0x7f) {
+                return 1;
+            }
+        } else if (c < 0xC2) {
+            return 1; /* a stray continuation or overlong lead */
+        } else if (c == 0xC2) {
+            i++;
+            if (i < len && (unsigned char)p[i] < 0xA0) {
+                return 1; /* U+0080..U+009F: the C1 controls and NEL */
+            }
+        } else if (c < 0xE0) {
+            i++; /* U+00A0..U+07FF: printable (surrogates cannot occur) */
+        } else if (c < 0xF0) {
+            unsigned char b1 = i + 1 < len ? (unsigned char)p[i + 1] : 0;
+            unsigned char b2 = i + 2 < len ? (unsigned char)p[i + 2] : 0;
+            if ((b1 == 0xBB && b2 == 0xBF) || /* U+FEFF: a leading BOM re-parses as one */
+                (b1 == 0xBF && b2 >= 0xBE) || /* U+FFFE, U+FFFF */
+                (b1 == 0xB7 && b2 >= 0x90 && b2 <= 0xAF) || /* U+FDD0..U+FDEF */
+                (b1 == 0x80 && (b2 == 0xA8 || b2 == 0xA9))) { /* LS, PS: breaks */
+                return 1;
+            }
+            i += 2;
+        } else {
+            /* U+10000..U+10FFFF: only the noncharacters' twins (U+nFFFE,
+             * U+nFFFF) are unprintable — last two bytes BF BE / BF BF */
+            if (i + 3 < len && (unsigned char)p[i + 2] == 0xBF && (unsigned char)p[i + 3] >= 0xBE) {
+                return 1;
+            }
+            i += 3;
+        }
+    }
+    return 0;
+}
+
+static int yw_blk_candidate(yw_blk *r, size_t entry) {
+    if (r->ncand == r->ccap) {
+        size_t ncap = r->ccap ? r->ccap * 2 : 64;
+        size_t *nc = (size_t *)realloc(r->cand, ncap * sizeof *nc);
+        if (nc == NULL) {
+            r->failed = YEPTRIS_ERROR_MEMORY;
+            return -1;
+        }
+        r->cand = nc;
+        r->ccap = ncap;
+    }
+    r->cand[r->ncand++] = entry;
+    return 0;
+}
+
+static int yw_blk_walk(yw_blk *r, YeptrisNode node, int depth) {
+    if (r->failed != 0 || !r->json_shaped) {
+        return -1;
+    }
+    if (depth > YW_MAX_DEPTH) {
+        r->failed = YEPTRIS_ERROR_DEPTH;
+        return -1;
+    }
+    YeptrisNodeKind kind = yeptris_node_kind(node);
+    size_t alen = 0;
+    size_t tlen = 0;
+    (void)yeptris_node_anchor(node, &alen);
+    (void)yeptris_node_tag(node, &tlen);
+    if (kind == YEPTRIS_NODE_ALIAS || alen != 0 || tlen != 0) {
+        r->json_shaped = 0;
+        return -1;
+    }
+    if (kind == YEPTRIS_NODE_SCALAR) {
+        size_t vl = 0;
+        const char *v = yeptris_node_value(node, &vl);
+        YeptrisScalarStyle sty = yeptris_node_style(node);
+        if (sty == YEPTRIS_STYLE_ANY) {
+            sty = YEPTRIS_STYLE_PLAIN; /* "no recorded style" is plain */
+        }
+        /* only a string that ARRIVED quoted may retype: a native plain
+         * (a number, true/false/null) already carries its own type */
+        int was_string = sty == YEPTRIS_STYLE_DOUBLE_QUOTED;
+        if (was_string) {
+            if (vl == 0) {
+                /* an empty plain emits as nothing (null on re-parse) */
+                sty = YEPTRIS_STYLE_SINGLE_QUOTED;
+            } else if (yw_unprintable(v, vl)) {
+                /* a byte the plain/single routes cannot spell raw */
+                sty = YEPTRIS_STYLE_DOUBLE_QUOTED;
+            } else if (yw_may_retype(v, vl)) {
+                /* may re-parse as another type: the resolver's verdict
+                 * decides (the scratch build below) — plain meanwhile */
+                sty = YEPTRIS_STYLE_PLAIN;
+            } else {
+                /* LITERAL is "the block form when the content allows
+                 * one, your own demotion otherwise" (sc_route's sty 4/5
+                 * arm): a multiline string answers a literal block —
+                 * js-yaml's and PyYAML's shape — an unblockable one
+                 * (a trailing blank, a space before a break) and a
+                 * multiline KEY take double quotes, and a single-line
+                 * string falls through to the plain/single/double
+                 * routes exactly as a plain would. It must not ride
+                 * PLAIN here: a built plain holding a line break takes
+                 * the single-quoted multiline route, which writes the
+                 * break with no continuation indent — output that does
+                 * not re-parse. */
+                sty = YEPTRIS_STYLE_LITERAL;
+            }
+        } else if (sty != YEPTRIS_STYLE_PLAIN) {
+            r->json_shaped = 0; /* single-quoted or block: YAML text */
+            return -1;
+        } else if (yeptris_node_tag_id(node) == YEPTRIS_TAG_STR) {
+            r->json_shaped = 0; /* a plain string: `{a: 1}` is flow YAML */
+            return -1;
+        }
+        long off = yw_blk_blob(r, v ? v : "", vl);
+        if (off < 0 ||
+            yw_blk_push(r, YEPTRIS_BUILD_SCALAR, (uint8_t)sty, (size_t)off, (uint32_t)vl) != 0) {
+            return -1;
+        }
+        if (was_string && sty == YEPTRIS_STYLE_PLAIN && yw_may_retype(v, vl)) {
+            return yw_blk_candidate(r, r->n - 1);
+        }
+        return 0;
+    }
+    uint8_t op = kind == YEPTRIS_NODE_MAPPING ? YEPTRIS_BUILD_MAP : YEPTRIS_BUILD_SEQ;
+    if (yw_blk_push(r, op, 0, 0, 0) != 0) {
+        return -1;
+    }
+    size_t n = kind == YEPTRIS_NODE_MAPPING ? yeptris_node_map_count(node) * 2
+                                             : yeptris_node_seq_count(node);
+    if (n > 0) {
+        if (g_kids_cap[depth] < n) {
+            size_t ncap = g_kids_cap[depth] ? g_kids_cap[depth] : 16;
+            while (ncap < n) {
+                ncap *= 2;
+            }
+            YeptrisNode *nk = (YeptrisNode *)realloc(g_kids[depth], ncap * sizeof *nk);
+            if (nk == NULL) {
+                r->failed = YEPTRIS_ERROR_MEMORY;
+                return -1;
+            }
+            g_kids[depth] = nk;
+            g_kids_cap[depth] = ncap;
+        }
+        if (depth + 1 > g_kids_used) {
+            g_kids_used = depth + 1;
+        }
+        size_t got = yeptris_node_children(node, g_kids[depth], n);
+        for (size_t i = 0; i < got; i++) {
+            if (yw_blk_walk(r, g_kids[depth][i], depth + 1) != 0) {
+                return -1;
+            }
+        }
+    }
+    return yw_blk_push(r, YEPTRIS_BUILD_END, 0, 0, 0);
+}
+
+/* The resolver's verdict on every candidate string: ONE scratch
+ * document — a sequence of the candidates as PLAIN scalars over the
+ * same blob — built and read back through yeptris_node_tag_id. A
+ * non-STR verdict rewrites that entry's style to single quotes (the
+ * typed word would otherwise re-parse as its type; the unprintable
+ * class already rides double quotes, and multiline/exotic content is
+ * the emitter's own SINGLE -> DQ demotion). 0 on success. */
+static int yw_blk_verdict(yw_blk *r) {
+    YeptrisDocument s = yeptris_document_new();
+    if (s == NULL) {
+        return -1;
+    }
+    size_t n = r->ncand + 2;
+    YeptrisBuildEntry *e = (YeptrisBuildEntry *)malloc(n * sizeof *e);
+    YeptrisNode *kids = (YeptrisNode *)malloc(r->ncand * sizeof *kids);
+    int rc = -1;
+    if (e != NULL && kids != NULL) {
+        memset(e, 0, n * sizeof *e);
+        e[0].op = YEPTRIS_BUILD_SEQ;
+        for (size_t i = 0; i < r->ncand; i++) {
+            e[i + 1] = r->e[r->cand[i]];
+        }
+        e[n - 1].op = YEPTRIS_BUILD_END;
+        YeptrisNode root;
+        if (yeptris_document_build(s, e, n, r->blob, r->blen) == YEPTRIS_OK &&
+            (root = yeptris_document_root(s, 0)) != NULL &&
+            yeptris_node_children(root, kids, r->ncand) == r->ncand) {
+            for (size_t i = 0; i < r->ncand; i++) {
+                /* STR: it re-parses as the same string and takes the
+                 * strings' block form; anything else takes quotes */
+                r->e[r->cand[i]].style = yeptris_node_tag_id(kids[i]) == YEPTRIS_TAG_STR
+                                             ? YEPTRIS_STYLE_LITERAL
+                                             : YEPTRIS_STYLE_SINGLE_QUOTED;
+            }
+            rc = 0;
+        }
+    }
+    free(kids);
+    free(e);
+    yeptris_document_free(s);
+    return rc;
+}
+
+/* Can any YAML-only indicator byte occur OUTSIDE a string literal? A
+ * JSON document's structural vocabulary is `{ } [ ] : ,`, numbers,
+ * three words and whitespace — a comment '#', an anchor '&', an alias
+ * '*', a tag '!', a block scalar '|' or '>', a single quote, a
+ * directive '%', the reserved '@' and '`', and the explicit-key '?' are
+ * YAML and only YAML. This is the fallback path's second gate: the
+ * strict reader refused the text (a tree past its depth cap — or YAML
+ * that merely LOOKS like a JSON wire once parsed: `"d" # a comment`
+ * is one double-quoted scalar and a comment the DOM never sees), so
+ * the bytes decide. 1 = nothing but JSON can be out here. */
+static int yw_json_lexical(const char *p, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        char c = p[i];
+        if (c == '"') {
+            i++;
+            while (i < len && p[i] != '"') {
+                i += (p[i] == '\\') ? 2 : 1;
+            }
+            continue;
+        }
+        switch (c) {
+        case '#':
+        case '&':
+        case '*':
+        case '!':
+        case '|':
+        case '>':
+        case '\'':
+        case '%':
+        case '@':
+        case '`':
+        case '?':
+            return 0;
+        default:
+            break;
+        }
+    }
+    return 1;
+}
+
+/* The block door: JSON text in, BLOCK-style YAML out (best_width rides
+ * yeptris_emit_options — the block scalar fold column; <= 0 is the
+ * library default). Text that is not a JSON wire answers through the
+ * fidelity door above, unchanged. */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_dump_block(const char *data, size_t len, int best_width) {
+    YeptrisStatus st = YEPTRIS_OK;
+    YeptrisDocument doc = yeptris_parse_json(data, len, &st);
+    if (doc == NULL) {
+        /* past the strict reader's depth cap — or not JSON at all. The
+         * bytes settle it before the YAML engine is asked to parse: a
+         * YAML-only indicator outside a string means YAML text, and the
+         * fidelity door answers it exactly as it always has */
+        if (!yw_json_lexical(data, len)) {
+            return yeptris_wasm_dump_ex(data, len, 0, best_width);
+        }
+        st = YEPTRIS_OK;
+        doc = yeptris_parse(data, len, &st);
+        if (doc == NULL) {
+            /* unparsable (or an empty stream): the fidelity door's own
+             * answer and error channel, verbatim */
+            return yeptris_wasm_dump_ex(data, len, 0, best_width);
+        }
+    }
+    yw_blk r;
+    memset(&r, 0, sizeof r);
+    r.json_shaped = 1;
+    /* Pre-size from the wire: JSON carries about one build entry per six
+     * bytes and never more scalar bytes than the text itself. The
+     * doubling growth from 64 entries re-copied these multi-MB buffers a
+     * dozen times on the audit's large fixture (9% of the walk). */
+    r.cap = len / 6 + 64;
+    r.e = (YeptrisBuildEntry *)malloc(r.cap * sizeof *r.e);
+    r.bcap = len + 1;
+    r.blob = (char *)malloc(r.bcap);
+    if (r.e == NULL || r.blob == NULL) {
+        yw_blk_free(&r);
+        capture_plain("document rebuild failed");
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    int rc = -1;
+    if (yeptris_document_count(doc) == 1) {
+        YeptrisNode root = yeptris_document_root(doc, 0);
+        if (root != NULL) {
+            rc = yw_blk_walk(&r, root, 0);
+        }
+    } else {
+        r.json_shaped = 0; /* a multi-document stream is YAML text */
+    }
+    yeptris_document_free(doc);
+    yw_kids_release();
+    if (!r.json_shaped) {
+        yw_blk_free(&r);
+        return yeptris_wasm_dump_ex(data, len, 0, best_width);
+    }
+    if (rc != 0) {
+        int status = r.failed != 0 ? r.failed : YEPTRIS_ERROR_MEMORY;
+        yw_blk_free(&r);
+        capture_plain(status == YEPTRIS_ERROR_DEPTH ? "document nesting exceeds the rebuild depth cap"
+                                                    : "document rebuild failed");
+        return status;
+    }
+    if (r.ncand > 0 && yw_blk_verdict(&r) != 0) {
+        yw_blk_free(&r);
+        capture_plain("document rebuild failed");
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    YeptrisDocument b = yeptris_document_new();
+    /* a tree with no scalar bytes (numbers only) carries no blob: the
+     * build API refuses a NULL blob even at length 0 */
+    YeptrisStatus bst = b == NULL
+                            ? YEPTRIS_ERROR_MEMORY
+                            : yeptris_document_build(b, r.e, r.n, r.blen > 0 ? r.blob : "", r.blen);
+    yw_blk_free(&r);
+    if (bst != YEPTRIS_OK) {
+        yeptris_document_free(b);
+        capture_plain(bst == YEPTRIS_ERROR_DEPTH ? "document nesting exceeds the rebuild depth cap"
+                                                 : "document rebuild failed");
+        return bst;
+    }
+    yeptris_emit_options opts;
+    memset(&opts, 0, sizeof opts);
+    opts.size = (uint32_t)sizeof opts; /* the size-versioned contract */
+    opts.best_width = best_width;
+    size_t out_len = 0;
+    char *out = yeptris_serialize_ex(b, &opts, &out_len);
+    yeptris_document_free(b);
+    if (out == NULL) {
+        snprintf(last_error, sizeof last_error, "serialization failed");
+        last_error_line = 0;
+        last_error_column = 0;
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    publish_out(out, out_len);
+    return YEPTRIS_OK;
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -597,7 +1329,7 @@ int yeptris_wasm_each_next(void) {
     }
     if (st == YEPTRIS_OK) {
         size_t out_len = 0;
-        char *out = yeptris_serialize_json(doc, &out_len);
+        char *out = yw_json(doc, &out_len);
         yeptris_document_free(doc);
         if (out == NULL) {
             capture_plain("serialization failed");

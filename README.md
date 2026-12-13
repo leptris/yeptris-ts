@@ -18,17 +18,20 @@ const doc = await load("name: yeptris\nlangs:\n- c\n- rust\n");
 // { name: "yeptris", langs: ["c", "rust"] }
 
 const yaml = await dump({ name: "yeptris", langs: ["c", "rust"] });
-// the engine's canonical, byte-stable YAML
+// name: yeptris
+// langs:
+// - c
+// - rust
 ```
 
 ## API
 
 | Function | What it answers |
 | --- | --- |
-| `load(yaml, options?)` | The document as a JavaScript value (malformed input throws `YamlError` with line/column). A multi-document stream answers with the FIRST document. With a validation gate armed (below) it validates BEFORE loading. |
-| `loadAll(yaml, options?)` | Every document of a multi-document stream, in stream order (`js-yaml` parity; an empty stream answers `[]`). An armed gate validates the whole stream first. |
-| `loadJSON(yaml)` | The engine's canonical JSON string. |
-| `dump(json, options?)` | JSON text (or any JSON-serializable value) to canonical YAML; JSON is a subset of YAML 1.2 flow, so the one parse engine takes it. Options (js-yaml parity names over the engine's `yeptris_emit_options`): `lineWidth` folds flow collections past that column (default 80, `-1` disables folding), `canonical` rides the engine's fixed form. `indent`/`flowLevel` have no engine option and are rejected, never silently ignored. |
+| `load(yaml, options?)` | The document as a JavaScript value (malformed input throws `YamlError` with line/column). A multi-document stream answers with the FIRST document. With a validation gate armed (below) it validates BEFORE loading. Strict-JSON text answers through V8's own `JSON.parse` — the same tree, key order included: JSON is a subset of YAML 1.2, and nothing crossing the wasm boundary builds JavaScript values faster than the native parser. |
+| `loadAll(yaml, options?)` | Every document of a multi-document stream, in stream order (`js-yaml` parity; an empty stream answers `[]`; a strict-JSON text is one document). An armed gate validates the whole stream first. |
+| `loadJSON(yaml)` | Byte-minimal JSON — `JSON.stringify`'s shape: no padding space after `:` or between members, no trailing newline. Strict-JSON text answers its own compact form (its spelling, insignificant whitespace removed); anything else is the engine's compact render. |
+| `dump(json, options?)` | JSON text (or any JSON-serializable value) to YAML in **block style** — `js-yaml`'s shape (below). Options (js-yaml parity names over the engine's `yeptris_emit_options`): `flow` (true: every collection flow, keys and strings double-quoted — the form the default answered before #86; js-yaml's `flowLevel: 0`), `lineWidth` (the fold column, default 80, `-1` disables folding), `canonical` (the engine's fixed form). `indent`/`flowLevel` have no engine option and are rejected, never silently ignored. |
 | `events(yaml, options?)` | Every event of the stream as an array of plain objects, in stream order: the engine's recorder bulk drain (one wasm crossing per stream). The normalized event vocabulary is shared with the ruby/py/rs faces and documented as data in [`test/fixtures/events.json`](test/fixtures/events.json). |
 | `validate(input, options?)` | The WHOLE validation report: every diagnostic, in engine order (`[]` when valid). |
 | `isValid(input, options?)` | `true` when `validate` answers no diagnostics. |
@@ -63,6 +66,34 @@ await init();                      // once, up front
 const doc = loadSync(yaml);        // synchronous from here on
 const diags = validateSync(yaml, { schema: "core" });
 ```
+
+### Dump styles
+
+`dump` answers block style — the shape `js-yaml.dump` answers — and a
+string dumps **plain exactly when it re-parses as the same string**
+(the engine's resolver decides; a typed word takes single quotes):
+
+```js
+await dump({ name: "yeptris", langs: ["c", "rust"], when: "true", port: 5432, note: "l1\nl2" });
+// name: yeptris
+// langs:
+// - c
+// - rust
+// when: 'true'
+// port: 5432
+// note: |-
+//   l1
+//   l2
+```
+
+A value crosses as `JSON.stringify`'s text (so `toJSON`, `undefined`
+and cycle semantics stay V8's), the engine re-types it into a built
+document — a built document emits block collections — and line breaks
+answer a literal block. `dump(text)` takes JSON text by contract; text
+that is YAML instead keeps its recorded styles (the pre-#86 fidelity
+door). Before #86 the default emitted *flow* style with quoted keys —
+2.7x js-yaml's bytes on a 2.9 MB document; `{ flow: true }` answers
+that form.
 
 ## Validation
 
