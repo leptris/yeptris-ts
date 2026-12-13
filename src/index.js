@@ -26,6 +26,27 @@ const encoder = new TextEncoder();
 // the whole source span, never one per value
 const decoder = new TextDecoder();
 
+// The text OUT crossing (#86): ONE native TextDecoder.decode over the
+// answer's heap span. emscripten's UTF8ToString is a per-character JS
+// loop — 2.1 ms against decode's 0.85 ms on the large fixture's 2.5 MB
+// wire, a fifth of the small JSON load — and it truncated at the first
+// NUL byte (decode keeps it: no engine answer carries one raw, every
+// control is escaped). ignoreBOM keeps a leading U+FEFF a character,
+// exactly as UTF8ToString did (measured; the engine's answers carry
+// none).
+const outDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+
+/** Drains g_out as a JS string and releases it (the g_out discipline:
+ * read, then out_free — idempotent on an empty buffer). The heap view
+ * is fetched after the calls: the memory may have grown. */
+function decodeOut(mod) {
+  const ptr = mod._yeptris_wasm_out();
+  const len = mod._yeptris_wasm_out_len();
+  const text = outDecoder.decode(mod.HEAPU8.subarray(ptr, ptr + len));
+  mod._yeptris_wasm_out_free();
+  return text;
+}
+
 /** A str record's RAW span (escapes untouched) -> its value: spans
  * without a backslash (the common case) ARE the value; the rest carry
  * well-formed JSON escapes (the strict route validated the string
@@ -104,8 +125,7 @@ function run(mod, fn, input, ...args) {
         mod._yeptris_wasm_last_error_line(),
         mod._yeptris_wasm_last_error_column());
     }
-    const out = mod.UTF8ToString(mod._yeptris_wasm_out(), mod._yeptris_wasm_out_len());
-    return out;
+    return decodeOut(mod);
   } finally {
     freeCstr(mod, ptr);
     // the C side mallocs the output per call and nothing else freed
@@ -129,8 +149,10 @@ async function mod() {
   for (const fn of [
     "_yeptris_wasm_load",
     "_yeptris_wasm_load_all",
+    "_yeptris_wasm_json_compact",
     "_yeptris_wasm_dump",
     "_yeptris_wasm_dump_ex",
+    "_yeptris_wasm_dump_block",
     "_yeptris_wasm_events",
     "_yeptris_wasm_event_records",
     "_yeptris_wasm_event_count",
@@ -299,9 +321,7 @@ function toDiagnostic(raw) {
 }
 
 function drainReport(mod, st) {
-  const raw = JSON.parse(
-    mod.UTF8ToString(mod._yeptris_wasm_out(), mod._yeptris_wasm_out_len()));
-  mod._yeptris_wasm_out_free();
+  const raw = JSON.parse(decodeOut(mod));
   return raw.map(toDiagnostic);
 }
 
@@ -691,9 +711,7 @@ function eachDocumentCore(mod, yaml, vo) {
           if (mod._yeptris_wasm_each_frame() === 0) {
             return; // the stream is over
           }
-          const document = JSON.parse(
-            mod.UTF8ToString(mod._yeptris_wasm_out(), mod._yeptris_wasm_out_len()));
-          mod._yeptris_wasm_out_free();
+          const document = JSON.parse(decodeOut(mod));
           yield { document, index, error: undefined };
         } else {
           yield {
@@ -754,22 +772,116 @@ export function eachDocumentSync(yaml, options) {
 
 // ---- load/dump cores (shared by the async and Sync forms) --------------
 
+// ---- JSON text in: the native floor (#86 item 1) --------------------------
+//
+// JSON is a subset of YAML 1.2, so load(json) has to answer the tree
+// JSON.parse answers — and no route through the wasm boundary can
+// answer it faster than V8's own parser. Measured on the 2.3 MB audit
+// fixture (process CPU time, load ~90): the engine's strict parse
+// alone is 2.8 ms and the input crossing 2.4 ms, while a JS-side
+// materializer over the tape columns needs ~13 ms just to slice its
+// 200k strings — against 9.6-13 ms for ALL of JSON.parse (V8 builds
+// each string AND its property in ~48 ns). The double pass 0.6.110
+// paid instead (DOM parse + serialize_json 27.7 ms, UTF8ToString
+// 7 ms, JSON.parse 11.5 ms) sat at 0.33x; the small document paid
+// 7 us for the DOM route alone (the strict tape parse: 0.4 us).
+//
+// So strict-JSON text answers through JSON.parse itself: the parse IS
+// the probe — one native call, nothing added on the fast path.
+// Everything it refuses is not JSON, and rides the engine route
+// unchanged with the engine's own error. A ~30 ns head screen keeps
+// YAML documents out of the throw path (a SyntaxError capture costs
+// microseconds — a sixth of the small YAML load).
+//
+// What moves against 0.6.110 on strict-JSON input, each TOWARD the
+// incumbent's tree: a lone-surrogate escape ("\ud800") answers its
+// string (the engine refused the document); 1e400 answers Infinity
+// (0.6.110 emitted the non-JSON word `inf` and died in JSON.parse
+// with a raw SyntaxError); a raw U+0085/U+2028/U+2029 inside a string
+// stays that character (the YAML engine normalized it to a line
+// break); nesting past the engine's 1000 cap answers the tree.
+
+/** Can this text be a JSON document at all? JSON's first token is an
+ * object, array, string, number (a "-" continues with a digit only),
+ * true, false or null — the head alone settles most YAML documents
+ * (`---`, `key:`, `- item`) without throwing. */
+function jsonHead(s) {
+  const n = s.length;
+  let i = 0;
+  while (i < n) {
+    const c = s.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      i++;
+    } else {
+      break;
+    }
+  }
+  if (i >= n) {
+    return false;
+  }
+  const c = s.charCodeAt(i);
+  if (c === 123 || c === 91 || c === 34) {
+    return true; // { [ "
+  }
+  if (c >= 48 && c <= 57) {
+    return true; // a digit
+  }
+  if (c === 45) {
+    const d = i + 1 < n ? s.charCodeAt(i + 1) : 0;
+    return d >= 48 && d <= 57;
+  }
+  if (c === 116) {
+    return s.startsWith("true", i);
+  }
+  if (c === 102) {
+    return s.startsWith("false", i);
+  }
+  if (c === 110) {
+    return s.startsWith("null", i);
+  }
+  return false;
+}
+
+/** The tree JSON.parse answers for `input`, or undefined when the text
+ * is not strict JSON (the caller rides the engine route). JSON.parse
+ * never answers undefined, so the sentinel is unambiguous. */
+function jsonInputValue(input) {
+  if (typeof input !== "string" || !jsonHead(input)) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(input);
+  } catch {
+    return undefined; // not JSON: the engine decides, and names the error
+  }
+}
+
+/** The document as a JavaScript value: strict-JSON text answers
+ * through the native parser, everything else through the engine's
+ * (compact) JSON wire — the same value either way. */
+function documentValue(mod, input) {
+  const native = jsonInputValue(input);
+  return native !== undefined
+    ? native
+    : JSON.parse(run(mod, mod._yeptris_wasm_load, input));
+}
+
 function loadCore(mod, yaml, options) {
   const vo = parseValidateOptions(options, "load", true);
   if (!vo.armed) {
-    return JSON.parse(run(mod, mod._yeptris_wasm_load, yaml));
+    return documentValue(mod, yaml);
   }
   // validate BEFORE loading (the ruby/py law): the document only
   // materializes when the walk is clean — or when collect asked for
   // both, in which case the pair answers even for a dirty walk
   const diags = validateWithOptions(mod, yaml, vo);
   if (vo.collect) {
-    return { document: JSON.parse(run(mod, mod._yeptris_wasm_load, yaml)), diagnostics: diags };
+    return { document: documentValue(mod, yaml), diagnostics: diags };
   }
   if (diags.length > 0) {
     throw new ValidationError(diags);
   }
-  return JSON.parse(run(mod, mod._yeptris_wasm_load, yaml));
+  return documentValue(mod, yaml);
 }
 
 function loadAllCore(mod, yaml, options) {
@@ -782,22 +894,68 @@ function loadAllCore(mod, yaml, options) {
       throw new ValidationError(diags);
     }
   }
+  // JSON has no document markers: a strict-JSON text is ONE document
+  const native = jsonInputValue(yaml);
+  if (native !== undefined) {
+    return [native];
+  }
   return JSON.parse(run(mod, mod._yeptris_wasm_load_all, yaml));
+}
+
+// ---- the JSON -> JSON door (yeptris-ts#86 item 3) -------------------------
+//
+// loadJSON answers byte-minimal JSON. For strict-JSON text the
+// compaction door does it with no tree at all: the engine validates
+// the strict grammar (its one truth), then one linear pass drops the
+// insignificant whitespace — a document that carries none IS its own
+// compact form and answers the caller's own string. The DOM route it
+// replaces (parse, then a 200k-node serialize walk: 19 ms of 29 on the
+// 2.3 MB fixture) answered with a padding space after every ':' and
+// between every member: +9.6% bytes against JSON.stringify.
+//
+// Numbers and string escapes keep the document's own spelling (the
+// value is identical; `1.50` stays `1.50` where a canonical re-print
+// would write `1.5`). Text that is not strict JSON — or a tree past
+// the strict reader's depth cap — answers through the YAML engine's
+// compact render instead, with the engine's error channel.
+
+/** yeptris_wasm_json_compact's "nothing to remove" answer. */
+const JW_ALREADY_COMPACT = -1;
+
+function loadJSONCore(mod, input) {
+  const [ptr, len] = cstr(mod, input);
+  try {
+    const st = mod._yeptris_wasm_json_compact(ptr, len);
+    if (st === 0) {
+      return decodeOut(mod);
+    }
+    if (st === JW_ALREADY_COMPACT) {
+      return input;
+    }
+    if (mod._yeptris_wasm_load(ptr, len) !== 0) {
+      throw failFrom(mod);
+    }
+    return decodeOut(mod);
+  } finally {
+    freeCstr(mod, ptr);
+    mod._yeptris_wasm_out_free(); // idempotent (frees NULL = no-op)
+  }
 }
 
 function dumpCore(mod, json, options) {
   const text = typeof json === "string" ? json : JSON.stringify(json);
   let canonical = 0;
   let lineWidth = 0; // <= 0 rides the library default (emit.h)
+  let flow = false;
   if (options !== undefined && options !== null) {
     if (typeof options !== "object") {
       throw new TypeError("yeptris: dump options must be an object");
     }
     for (const key of Object.keys(options)) {
-      if (key !== "lineWidth" && key !== "canonical") {
+      if (key !== "lineWidth" && key !== "canonical" && key !== "flow") {
         throw new TypeError(
           `yeptris: dump option "${key}" is not supported ` +
-            `(the engine surface is lineWidth + canonical)`);
+            `(the engine surface is flow + lineWidth + canonical)`);
       }
     }
     if (options.lineWidth !== undefined) {
@@ -816,8 +974,21 @@ function dumpCore(mod, json, options) {
       }
       canonical = options.canonical ? 1 : 0;
     }
+    if (options.flow !== undefined) {
+      if (typeof options.flow !== "boolean") {
+        throw new TypeError("yeptris: dump option flow must be a boolean");
+      }
+      flow = options.flow;
+    }
   }
-  return run(mod, mod._yeptris_wasm_dump_ex, text, canonical, lineWidth);
+  // BLOCK is the default door (js-yaml's shape). flow and canonical
+  // ride the fidelity door: the recorded styles of the JSON wire
+  // (flow collections, double-quoted strings) and the engine's fixed
+  // form respectively.
+  if (flow || canonical) {
+    return run(mod, mod._yeptris_wasm_dump_ex, text, canonical, lineWidth);
+  }
+  return run(mod, mod._yeptris_wasm_dump_block, text, lineWidth);
 }
 
 // ---- the event face (the recorder's bulk drain) ------------------------
@@ -1737,8 +1908,7 @@ function loadCborCore(mod, bytes, co) {
     if (st !== 0) {
       throw failFrom(mod);
     }
-    return JSON.parse(
-      mod.UTF8ToString(mod._yeptris_wasm_out(), mod._yeptris_wasm_out_len()));
+    return JSON.parse(decodeOut(mod));
   } finally {
     freeCstr(mod, ptr);
     mod._yeptris_wasm_out_free(); // idempotent (frees NULL = no-op)
@@ -1753,8 +1923,7 @@ function loadCborAllCore(mod, bytes, co) {
     if (st !== 0) {
       throw failFrom(mod);
     }
-    return JSON.parse(
-      mod.UTF8ToString(mod._yeptris_wasm_out(), mod._yeptris_wasm_out_len()));
+    return JSON.parse(decodeOut(mod));
   } finally {
     freeCstr(mod, ptr);
     mod._yeptris_wasm_out_free();
@@ -1856,6 +2025,10 @@ export async function dumpCborAll(values, options) {
  * with the FIRST document (the engine's json contract); every
  * document of a stream comes from loadAll.
  *
+ * Strict-JSON text answers through V8's own JSON.parse — the same
+ * value, and the fastest route there is (jsonInputValue's note);
+ * everything else is the engine's.
+ *
  * options arms a validation gate (the ruby/py load law: validate
  * BEFORE loading) — schema: "core" | "json" | a compiled Schema,
  * jsonSchema: object | string. With diagnostics present the load
@@ -1880,10 +2053,17 @@ export async function loadAll(yaml, options) {
   return loadAllCore(m, yaml, options);
 }
 
-/** Parse YAML text and return the engine's canonical JSON string. */
+/** Parse YAML text and return it as byte-minimal JSON (#86): no
+ * padding space after ':' and none between members — JSON.stringify's
+ * shape (a float keeps the engine's shortest spelling there, e.g.
+ * `1e+21`). Strict-JSON text answers its own compact form (the
+ * document's spelling, insignificant whitespace removed — see
+ * loadJSONCore); anything else is the engine's compact render. Throws
+ * YamlError with line/column on malformed input. A multi-document
+ * stream answers with the FIRST document. */
 export async function loadJSON(yaml) {
   const m = await mod();
-  return run(m, m._yeptris_wasm_load, yaml);
+  return loadJSONCore(m, yaml);
 }
 
 // ---- the async entries (initialize on demand) ---------------------------
@@ -1918,13 +2098,31 @@ export async function events(yaml, options) {
 }
 
 /** Convert JSON text (or any JSON-serializable value) to the engine's
- * byte-stable YAML. JSON is a subset of YAML 1.2 flow, so the one
- * parse engine takes it.
+ * byte-stable YAML, in BLOCK style by default (#86) — js-yaml's shape:
+ *
+ *   name: yeptris
+ *   langs:
+ *   - c
+ *   - rust
+ *
+ * A JavaScript value crosses as JSON.stringify's text (V8's own wire:
+ * toJSON, `undefined` and cycle semantics stay native) and is re-typed
+ * into a built document, because a built document emits block
+ * collections (yeptris_wasm_dump_block's note). A string dumps PLAIN
+ * exactly when it re-parses as the same string — the engine's
+ * resolver rules; anything else takes single quotes (double where
+ * escapes are needed); numbers and true/false/null keep their bytes.
+ * Text that is YAML rather than JSON rides the fidelity door instead,
+ * as before.
  *
  * options (js-yaml parity names over emit.h's yeptris_emit_options):
- *   lineWidth — fold flow collections once the current line exceeds
- *     this column (the engine's best_width). Default: the engine
- *     default (80); -1 disables folding.
+ *   flow — true: every collection renders flow, keys and strings
+ *     double-quoted — the 0.6.110 output (js-yaml's `flowLevel: 0`).
+ *     Default false: block (`flowLevel: -1`).
+ *   lineWidth — in flow, fold collections once the current line
+ *     exceeds this column (the engine's best_width; default 80); in
+ *     block, the fold column of long plain scalars. -1 disables
+ *     folding.
  *   canonical — the engine's fixed form: flow collections, quoted
  *     strings, typed words, shortest floats — a parse of the output
  *     re-serializes byte-identically. Default: false.
@@ -1966,7 +2164,7 @@ export function loadAllSync(yaml, options) {
 
 /** loadJSON's Sync twin. Throws unless the module is initialized. */
 export function loadJSONSync(yaml) {
-  return run(requireMod("loadJSONSync"), cached._yeptris_wasm_load, yaml);
+  return loadJSONCore(requireMod("loadJSONSync"), yaml);
 }
 
 /** events' Sync twin. Throws unless the module is initialized. */

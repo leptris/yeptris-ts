@@ -36,6 +36,76 @@ test("load: malformed input carries line/column", async () => {
     (e) => e.name === "YamlError" && e.line >= 1);
 });
 
+// ---- strict-JSON text: the native floor (#86) ----------------------------
+//
+// JSON is a subset of YAML 1.2, so load(json) has to answer the tree
+// JSON.parse answers — and no route through the wasm boundary builds
+// JavaScript values faster than V8's own parser (0.6.110's engine JSON
+// wire sat at 0.33x on the 2.3 MB audit fixture). The parse is the
+// probe: what it refuses is not JSON and rides the engine route.
+
+test("load: strict-JSON text answers exactly what JSON.parse answers", async () => {
+  const text = '{"b":1,"1":2,"a":3,"__proto__":{"x":1},"big":1e400,"neg":0,' +
+               '"esc":"\\n\\u00e9\\ud83d\\ude00"}';
+  const mine = await load(text);
+  const native = JSON.parse(text);
+  assert.equal(JSON.stringify(mine), JSON.stringify(native));
+  // V8's own key order (integer-like keys first), its own spelling of
+  // the specials — the same builder produced both trees
+  assert.deepEqual(Object.keys(mine), Object.keys(native));
+  assert.equal(Object.getPrototypeOf(mine), Object.prototype);
+  assert.ok(Object.prototype.hasOwnProperty.call(mine, "__proto__"));
+  assert.equal(mine.big, Infinity);
+  assert.equal(mine.neg, 0);
+  assert.equal(mine.esc, native.esc);
+  assert.deepEqual(await loadAll(text), [native]);
+  // a validation gate still runs first, on the engine's parse
+  await assert.rejects(
+    () => load('{"a":1,"a":2}', { schema: "core" }),
+    (e) => e.name === "ValidationError" && e.diagnostics[0].keyword === "duplicateKey");
+  assert.deepEqual(
+    (await load('{"a":1,"a":2}', { schema: "core", collect: true })).document,
+    { a: 2 });
+  // padded, and scalar-rooted
+  assert.deepEqual(await load(' \n{"a": [1, {"b": null}]}\n\t'), { a: [1, { b: null }] });
+  assert.equal(await load("42"), 42);
+  assert.equal(await load("true"), true);
+  assert.equal(await load("null"), null);
+  assert.equal(await load('"x"'), "x");
+  assert.deepEqual(await loadAll("42"), [42]);
+  // nesting past the engine's own cap answers the tree (0.6.110 raised
+  // YamlError there; V8 reads it)
+  const deep = "[".repeat(1500) + "1" + "]".repeat(1500);
+  let v = await load(deep);
+  let depth = 0;
+  while (Array.isArray(v)) {
+    depth++;
+    v = v[0];
+  }
+  assert.equal(depth, 1500);
+  assert.equal(v, 1);
+});
+
+test("load: what JSON.parse refuses rides the engine route unchanged", async () => {
+  // YAML, and the JSON look-alikes YAML accepts
+  assert.deepEqual(await load("a: 1\nb:\n- x\n"), { a: 1, b: ["x"] });
+  assert.deepEqual(await load("{a: 1}"), { a: 1 });
+  assert.deepEqual(await load("[1, 2,]"), [1, 2]);
+  assert.deepEqual(await load("- 1\n---\n- 2\n"), [1]); // the FIRST document
+  assert.deepEqual(await loadAll("- 1\n---\n- 2\n"), [[1], [2]]);
+  assert.deepEqual(await load("﻿{\"a\":1}"), { a: 1 }); // the engine strips a BOM
+  // an empty / comment-only stream answers the engine's empty output —
+  // which meets JSON.parse's own SyntaxError, as it always has
+  await assert.rejects(() => load(""), SyntaxError);
+  await assert.rejects(() => load("# just a comment\n"), SyntaxError);
+  await assert.rejects(() => load("a: [1,\n"), (e) => e.name === "YamlError" && e.line >= 1);
+  await assert.rejects(() => load("{"), (e) => e.name === "YamlError" && e.line >= 1);
+  await assert.rejects(() => loadAll("a: [1,\n"), (e) => e.name === "YamlError");
+  // a non-string input is refused the way it always was (the crossing's
+  // own TypeError — JSON.parse's ToString coercion never gets a chance)
+  await assert.rejects(() => load(42), TypeError);
+});
+
 // ---- multi-document streams (loadAll) ----
 
 test("loadAll: a multi-document stream yields every document", async () => {
@@ -92,12 +162,34 @@ test("load: a multi-document stream answers with the FIRST document", async () =
   // multi-doc forest serialized EMPTY and load() died in JSON.parse
   // with a raw SyntaxError (not a YamlError).
   assert.deepEqual(await load("a: 1\n---\nb: 2\n"), { a: 1 });
-  assert.equal(await loadJSON("a: 1\n---\nb: 2\n"), '{"a": 1}\n');
+  assert.equal(await loadJSON("a: 1\n---\nb: 2\n"), '{"a":1}');
 });
 
-test("loadJSON: the canonical JSON string", async () => {
-  const json = await loadJSON('{"a": [1, 2]}');
-  assert.deepEqual(JSON.parse(json), { a: [1, 2] });
+test("loadJSON: byte-minimal JSON (#86)", async () => {
+  // no padding space after ':' and none between members — the shape
+  // JSON.stringify answers (0.6.110 wrote `{"a": 1}`)
+  assert.equal(await loadJSON('{ "a" : [1, 2] , "b" : {} }'), '{"a":[1,2],"b":{}}');
+  assert.equal(await loadJSON('{\n  "a": 1,\n  "b": [\n    1,\n    2\n  ]\n}\n'), '{"a":1,"b":[1,2]}');
+  // no trailing newline either (the engine's render closes with one)
+  assert.equal(await loadJSON("a: 1\n"), '{"a":1}');
+  // a text that already carries no insignificant whitespace IS its own
+  // compact form: the caller's own string answers
+  const minimal = '{"a":[1,2],"b":{}}';
+  assert.equal(await loadJSON(minimal), minimal);
+  // the value is the document's, whichever door answered
+  const floats = await loadJSON("- 1.50\n- 1e-7\n");
+  assert.deepEqual(JSON.parse(floats), [1.5, 1e-7]);
+  assert.ok(!floats.includes(" "), "YAML in: the compact render");
+  // strict-JSON text keeps the document's OWN spelling (escapes, number
+  // text) — the same value, where the engine's render would re-print it
+  assert.equal(await loadJSON("[1.50, 1e-7]"), "[1.50,1e-7]");
+  assert.equal(await loadJSON(String.raw`{"a":"A\n"}`), String.raw`{"a":"A\n"}`);
+});
+
+test("loadJSON: malformed input carries the engine's line/column", async () => {
+  await assert.rejects(
+    () => loadJSON("a: [1,\n"),
+    (e) => e.name === "YamlError" && e.line >= 1);
 });
 
 test("dump: JSON value to canonical YAML", async () => {
@@ -114,6 +206,70 @@ test("dump: JSON text to canonical YAML", async () => {
 
 // ---- dump options (js-yaml parity over emit.h's yeptris_emit_options) ----
 
+// BLOCK is the default (#86): the shape js-yaml answers. 0.6.110 emitted
+// flow style — the JSON wire's recorded styles, re-emitted — at 2.7x
+// js-yaml's bytes on a 2.9 MB document, with no way to ask for block.
+test("dump: BLOCK style is the default (js-yaml's shape)", async () => {
+  assert.equal(await dump({ name: "yeptris", langs: ["c", "rust"] }),
+               "name: yeptris\nlangs:\n- c\n- rust\n");
+  assert.equal(await dump('{"a": {"b": [true, null]}}'), "a:\n  b:\n  - true\n  - null\n");
+  // the value door and the JSON-text door answer the same bytes
+  assert.equal(await dump({ a: [1, { b: [[2], 3] }], c: {}, d: [] }),
+               await dump('{"a":[1,{"b":[[2],3]}],"c":{},"d":[]}'));
+});
+
+test("dump: scalar styles — plain where it re-parses as the same string", async () => {
+  // typed words take single quotes (a plain `true` would re-parse as a
+  // bool); the empty string takes quotes; syntax-unsafe plains are
+  // demoted by the emitter; line breaks answer a literal block
+  const doc = {
+    s: "x", t: "true", n: 42, f: 1.5, b: false, z: null, e: "", m: "a: b",
+    q: "it's", ml: "l1\nl2", nul: "null", hex: "0x1F", date: "2023-01-02",
+  };
+  const yaml = await dump(doc);
+  assert.equal(
+    yaml,
+    "s: x\n" +
+    "t: 'true'\n" +
+    "n: 42\n" +
+    "f: 1.5\n" +
+    "b: false\n" +
+    "z: null\n" +
+    "e: ''\n" +
+    "m: 'a: b'\n" +
+    "q: it's\n" +
+    "ml: |-\n" +
+    "  l1\n" +
+    "  l2\n" +
+    "nul: 'null'\n" +
+    "hex: '0x1F'\n" +
+    "date: 2023-01-02\n");
+  assert.deepEqual(await load(yaml), doc);
+});
+
+test("dump: flow: true is the 0.6.110 flow form", async () => {
+  // flow collections, double-quoted keys and strings — what the default
+  // answered before #86 (js-yaml's flowLevel: 0)
+  const doc = { name: "yeptris", langs: ["c", "rust"] };
+  const flow = await dump(doc, { flow: true });
+  assert.equal(flow, '{"name": "yeptris", "langs": ["c", "rust"]}\n');
+  assert.equal(flow, await dump(doc, { flow: true, lineWidth: 80 }));
+  assert.equal(await dump(doc, { flow: false }), await dump(doc));
+});
+
+test("dump: JSON text takes the block door, YAML text the fidelity door", async () => {
+  // JSON is what `dump(text)` documents; it answers block style now
+  assert.equal(await dump("[1, 2]"), "- 1\n- 2\n");
+  assert.equal(await dump('"hi"'), "hi\n");
+  assert.equal(await dump("42"), "42\n");
+  // YAML text (undocumented, long accepted) keeps 0.6.110's answer
+  // byte for byte: recorded styles re-emitted
+  assert.equal(await dump("a:\n- 1\nb: [x, y]\n"), "a:\n- 1\nb: [x, y]\n");
+  assert.equal(await dump("a: 'x'\n"), "a: 'x'\n");
+  assert.equal(await dump("a: !!str 1\n"), "a: !!str 1\n");
+  assert.equal(await dump("a: &x 1\nb: *x\n"), "a: &x 1\nb: *x\n");
+});
+
 // 13 flow items: the emitter folds past a line's width, so the default
 // (80) wraps while a huge width cannot
 const LONG_ROW = {
@@ -122,8 +278,8 @@ const LONG_ROW = {
 };
 
 test("dump: lineWidth folds flow collections past the column", async () => {
-  const folded = await dump(LONG_ROW); // the 80 default folds
-  const wide = await dump(LONG_ROW, { lineWidth: 100000 });
+  const folded = await dump(LONG_ROW, { flow: true }); // the 80 default folds
+  const wide = await dump(LONG_ROW, { flow: true, lineWidth: 100000 });
   assert.notEqual(folded, wide, "the default must fold a long flow seq");
   assert.ok(folded.includes("\n"), "the folded form carries newlines");
   // the emitter always writes a trailing newline — strip it before
@@ -134,35 +290,49 @@ test("dump: lineWidth folds flow collections past the column", async () => {
 });
 
 test("dump: lineWidth -1 disables folding (js-yaml's unlimited)", async () => {
-  const unlim = await dump(LONG_ROW, { lineWidth: -1 });
-  assert.equal(unlim, await dump(LONG_ROW, { lineWidth: 100000 }));
+  const unlim = await dump(LONG_ROW, { flow: true, lineWidth: -1 });
+  assert.equal(unlim, await dump(LONG_ROW, { flow: true, lineWidth: 100000 }));
 });
 
 test("dump: a narrower width folds tighter", async () => {
-  const narrow = await dump(LONG_ROW, { lineWidth: 20 });
-  const folded = await dump(LONG_ROW); // the 80 default
+  const narrow = await dump(LONG_ROW, { flow: true, lineWidth: 20 });
+  const folded = await dump(LONG_ROW, { flow: true }); // the 80 default
   assert.ok(
     narrow.split("\n").length > folded.split("\n").length,
     `width 20 must fold tighter than 80:\n${narrow}`);
   assert.deepEqual(await load(narrow), LONG_ROW, "the tight fold re-parses");
 });
 
+test("dump: lineWidth rides the block door too (long plain scalars)", async () => {
+  // in block style the width is the fold column of a long plain scalar
+  // (the engine's block_fold; its default is the engine's to pick)
+  const doc = { d: "word ".repeat(40).trim() };
+  const unlim = await dump(doc, { lineWidth: -1 });
+  assert.ok(!unlim.trimEnd().includes("\n"), "-1 never folds a block scalar");
+  assert.deepEqual(await load(unlim), doc);
+  assert.deepEqual(await load(await dump(doc)), doc);
+  assert.equal(await dump(doc, { lineWidth: 40 }), await dump(doc, { lineWidth: 40, flow: false }));
+});
+
 test("dump: canonical rides the engine's fixed form", async () => {
   const doc = { a: 1, b: "x", c: [1, 2] };
   const canon = await dump(doc, { canonical: true });
-  assert.notEqual(canon, await dump(doc), "canonical differs from fidelity mode");
+  assert.notEqual(canon, await dump(doc), "canonical differs from block style");
   assert.ok(canon.includes("{"), "canonical spells flow collections");
   assert.ok(canon.includes('"x"'), "canonical quotes strings");
   // the canonical law: a parse of the output re-serializes byte-identically
   assert.equal(await dump(await load(canon), { canonical: true }), canon);
+  // flow does not reshape the fixed form
+  assert.equal(await dump(doc, { canonical: true, flow: true }), canon);
 });
 
 test("dump: default options match the no-options dump byte-for-byte", async () => {
-  // the wasm bridge's defaults (0, 0) are the library defaults: the
-  // options call must be a drop-in for the plain one
+  // the wasm bridge's defaults are the library defaults: the options
+  // call must be a drop-in for the plain one
   const doc = { a: [1, 2], b: { c: null }, d: "x".repeat(200) };
   assert.equal(await dump(doc, {}), await dump(doc));
   assert.equal(await dump(doc, { lineWidth: 80 }), await dump(doc));
+  assert.equal(await dump(doc, { flow: false }), await dump(doc));
   assert.equal(await dump(doc, null), await dump(doc));
 });
 
@@ -173,9 +343,97 @@ test("dump: option validation", async () => {
   await assert.rejects(() => dump({}, { lineWidth: 0 }), TypeError);
   await assert.rejects(() => dump({}, { lineWidth: -2 }), TypeError);
   await assert.rejects(() => dump({}, { canonical: 1 }), TypeError);
+  await assert.rejects(() => dump({}, { flow: 1 }), TypeError);
+  await assert.rejects(() => dump({}, { flow: "yes" }), TypeError);
   // indent/flowLevel have no engine option: rejected, never ignored
   await assert.rejects(() => dump({}, { indent: 4 }), TypeError);
   await assert.rejects(() => dump({}, { flowLevel: 1 }), TypeError);
+});
+
+test("dump: every non-string core word takes quotes — the resolver's productions", async () => {
+  // resolve/core12.c's whole non-string vocabulary: each spelling below
+  // re-parses as a typed value when written plain, so the dump must
+  // quote it (the binding asks the engine's resolver, per word class)
+  const words = [
+    "null", "Null", "NULL", "~",
+    "true", "True", "TRUE", "false", "False", "FALSE",
+    "0", "7", "42", "-1", "+1", "007", "9223372036854775808",
+    "0x1F", "0o17", "-0x1f", "+0o7",
+    "1.5", ".5", "5.", "-.5", "1e3", "1E3", "1e+3", "1e-3", "-1.5e3", "0.0",
+    ".inf", ".Inf", ".INF", "-.inf", "+.inf", ".nan", ".NaN", ".NAN",
+  ];
+  for (const w of words) {
+    const yaml = await dump({ k: w });
+    assert.equal(yaml, `k: '${w}'\n`, `value ${w}`);
+    assert.deepEqual(await load(yaml), { k: w });
+    assert.deepEqual(await load(await dump({ [w]: 1 })), { [w]: 1 }); // as a key
+  }
+  // and the look-alikes that ARE strings under the 1.2 core schema stay
+  // plain (js-yaml's dumper quotes these out of 1.1 caution; its loader
+  // reads them back as strings exactly like yeptris does)
+  for (const w of ["yes", "no", "on", "off", "y", "n", "2023-01-02", "1_000", "0b101", "0X1F"]) {
+    const yaml = await dump({ k: w });
+    assert.equal(yaml, `k: ${w}\n`, `plain ${w}`);
+    assert.deepEqual(await load(yaml), { k: w });
+  }
+});
+
+test("dump: a non-printable byte takes double quotes wherever it sits", async () => {
+  // the plain and single-quoted routes cannot spell these raw, and the
+  // engine's plain-safety walk does not reject them for a BUILT scalar
+  for (const cp of [0x01, 0x1f, 0x7f, 0x0b, 0x0c, 0x0d, 0x81, 0x85, 0xfeff, 0x2028, 0x2029,
+                    0xfffe, 0xfdd0]) {
+    for (const at of [0, 1, 7, 8, 12]) {
+      const s = "abcdefghijklmnop".slice(0, at) + String.fromCodePoint(cp) +
+                "abcdefghijklmnop".slice(at + 1);
+      for (const doc of [{ k: s }, [s], { [s]: 1 }]) {
+        const yaml = await dump(doc);
+        assert.deepEqual(await load(yaml), doc, `U+${cp.toString(16)} at ${at}`);
+        // the C0/C1 controls and DEL have no raw spelling at all
+        if (cp < 0x20 || cp === 0x7f || (cp >= 0x80 && cp <= 0x9f)) {
+          assert.ok(yaml.includes("\\"), `U+${cp.toString(16)} at ${at} is escaped`);
+        }
+      }
+    }
+  }
+});
+
+test("dump: line breaks answer a literal block; what cannot ride one takes double quotes", async () => {
+  const doc = {
+    a: "l1\nl2", b: "l1\n", c: "l1\n\n", d: "  l1\n  l2",
+    f: "a\rb", g: "a\tb", h: "x\ty", i: "x\ny",
+  };
+  const yaml = await dump(doc);
+  assert.equal(
+    yaml,
+    "a: |-\n  l1\n  l2\n" +
+    "b: |\n  l1\n" +
+    "c: |+\n  l1\n\n" +
+    "d: |-2\n    l1\n    l2\n" +
+    'f: "a\\rb"\n' +
+    'g: "a\\tb"\n' +
+    'h: "x\\ty"\n' + // a tab is not blockable: only the escape can carry it
+    "i: |-\n  x\n  y\n");
+  assert.deepEqual(await load(yaml), doc);
+  // a blank before the break is the engine's own call: a literal block on
+  // some engine pins, double quotes on others — either way it re-parses
+  const spaced = await dump({ e: "l1 \nl2" });
+  assert.deepEqual(await load(spaced), { e: "l1 \nl2" });
+});
+
+test("dump: YAML text that only looks like a JSON wire keeps the fidelity door", async () => {
+  // the strict reader refuses each of these; the DOM alone cannot tell
+  // the first from the JSON text "d" (a comment leaves no node)
+  assert.equal(await dump('"d" # a comment\n'), '"d"\n');
+  assert.equal(await dump('"d"\n---\n"e"\n'), '---\n"d"\n---\n"e"\n'); // two documents
+  assert.equal(await dump('{"a": 1} # c\n'), '{"a": 1}\n');
+});
+
+test("dump: the block output round-trips byte-stably through load()", async () => {
+  const doc = { a: [1, "true", { b: null, "": "~" }], "x: y": "z", ml: "l1\nl2\n" };
+  const once = await dump(doc);
+  assert.equal(await dump(await load(once)), once, "dump(load(dump(x))) == dump(x)");
+  assert.deepEqual(await load(once), doc);
 });
 
 test("round trip: yaml -> js -> yaml -> js is stable", async () => {
@@ -271,7 +529,8 @@ test("module guard: the built dist carries every guarded export", async () => {
   const factory = (await import("../dist/yeptris.mjs")).default;
   const m = await factory();
   for (const fn of ["_yeptris_wasm_load", "_yeptris_wasm_load_all", "_yeptris_wasm_dump",
-                    "_yeptris_wasm_dump_ex",
+                    "_yeptris_wasm_dump_ex", "_yeptris_wasm_dump_block",
+                    "_yeptris_wasm_json_compact",
                     "_yeptris_wasm_events", "_yeptris_wasm_event_records",
                     "_yeptris_wasm_event_count", "_yeptris_wasm_event_arena",
                     "_yeptris_wasm_event_arena_len", "_yeptris_wasm_events_free",
@@ -322,6 +581,19 @@ test("the wasm output buffer frees after every call", async () => {
   assert.equal(mod._yeptris_wasm_out(), 0, "output buffer not freed after load");
   await dump('{"k":"v"}');
   assert.equal(mod._yeptris_wasm_out(), 0, "output buffer not freed after dump");
+  // the #86 doors: the compaction door (both answers) and the block door
+  await loadJSON('{"k":"v"}'); // already compact: nothing published
+  assert.equal(mod._yeptris_wasm_out(), 0, "output buffer not freed after loadJSON (compact)");
+  await loadJSON('{ "k": "v" }');
+  assert.equal(mod._yeptris_wasm_out(), 0, "output buffer not freed after loadJSON (compacted)");
+  await loadJSON("k: v\n"); // the YAML engine's door
+  assert.equal(mod._yeptris_wasm_out(), 0, "output buffer not freed after loadJSON (YAML)");
+  await dump({ k: "v" }); // the block door
+  assert.equal(mod._yeptris_wasm_out(), 0, "output buffer not freed after the block dump");
+  await dump("k: [v]\n"); // YAML text: the fidelity door
+  assert.equal(mod._yeptris_wasm_out(), 0, "output buffer not freed after the fidelity dump");
+  await assert.rejects(() => loadJSON("k: [unclosed\n")); // an ERROR call
+  assert.equal(mod._yeptris_wasm_out(), 0);
   await assert.rejects(() => load("k: [unclosed\n")); // an ERROR call
   assert.equal(mod._yeptris_wasm_out(), 0);
 });
@@ -657,7 +929,9 @@ test("sync after init: every form answers like its async twin", async () => {
   assert.deepEqual(I.loadSync("k: v\n"), { k: "v" });
   assert.deepEqual(I.loadAllSync("a: 1\n---\nb: 2\n"), [{ a: 1 }, { b: 2 }]);
   assert.equal(I.loadJSONSync("a: 1\n"), await I.loadJSON("a: 1\n"));
+  assert.equal(I.loadJSONSync("{ a: 1 }"), await I.loadJSON("{ a: 1 }"));
   assert.equal(I.dumpSync({ k: "v" }), await I.dump({ k: "v" }));
+  assert.equal(I.dumpSync({ k: "v" }, { flow: true }), await I.dump({ k: "v" }, { flow: true }));
   assert.deepEqual(
     I.validateSync("a: 1\na: 2\n"),
     await I.validate("a: 1\na: 2\n"));
