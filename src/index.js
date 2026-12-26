@@ -1430,6 +1430,42 @@ export async function compilePlan(spec) {
 // parse() copies the input and retains tape + copy, the accessors
 // copy their answers out, free() releases both. The record kinds are
 // ABI-pinned (tape.h, appending-only) and exported below as data.
+//
+// THE COLUMN SNAPSHOT (yeptris-ts#97). columns() copies the three
+// columns out of the heap because its answer OUTLIVES the tape (the
+// contract: "the tape frees under these"). The copy's cost is the
+// ALLOCATION, not the bytes: V8 keeps a typed array of at most 64 bytes
+// on the JS heap (~25 ns) and gives anything larger an off-heap backing
+// store (~350 ns on the measurement box) — so the three slices a
+// 26-record tape used to answer cost ~900 ns, TWICE its parse, and the
+// small-document lane ran at 0.30x native JSON.parse while medium and
+// large led. ONE snapshot buffer now carries all three columns (the
+// kinds bytes, then offs and lens at 4-byte-aligned offsets): one
+// backing store instead of two, the same Uint8Array/Uint32Array
+// answers, byte for byte. Below SNAPSHOT_LOOP_MAX records a plain JS
+// loop fills the views (the three subarray() views set() would allocate
+// cost more than the copy); above it, set() rides the bulk memcpy.
+const SNAPSHOT_LOOP_MAX = 128;
+
+/** The #97 column block: the shim republishes {seq, count, kinds, offs,
+ * lens} at a FIXED heap address on every successful materialize, so the
+ * host reads five words straight off the heap instead of paying four
+ * more crossings for them. The address is a wasm static — read once per
+ * module (there is one cached module; a second instance is keyed by
+ * identity). An older dist lacks the door and answers 0: the per-word
+ * doors carry on (the capability-probe law — never a hard requirement). */
+let tapeInfo = { mod: null, addr: 0 };
+
+function tapeInfoAddr(mod) {
+  const probe = mod._yeptris_wasm_tape_info;
+  if (typeof probe !== "function") {
+    return 0;
+  }
+  if (tapeInfo.mod !== mod) {
+    tapeInfo = { mod, addr: probe() };
+  }
+  return tapeInfo.addr;
+}
 
 /** The tape record kinds (tape.h's YEP_T_*, ABI-pinned). `kinds` in
  * columns() answers these raw bytes; the names spell the vocabulary. */
@@ -1477,17 +1513,65 @@ export class JsonTape {
     return this._freed;
   }
 
-  _requireLive(who) {
+  _requireNotFreed(who) {
     if (this._freed) {
       throw new Error(
         `yeptris: the tape is freed — ${who} after free() is refused ` +
           "(parse again for a fresh tape)");
     }
+  }
+
+  _requireLive(who) {
+    this._requireNotFreed(who);
     if (this._mod._yeptris_wasm_tape_seq() !== this._seq) {
       throw new Error(
         "yeptris: stale tape — a newer parseJsonTape() replaced the " +
           "retained state; read this tape's records before parsing again");
     }
+  }
+
+  /** The live tape's columns after ONE crossing (#97): materialize, then
+   * read the shim's column block — the record count and the three column
+   * pointers, then the seq (the stale guard `_requireLive` answers
+   * through its own crossing) — straight off the heap. Answers
+   * `{ count, kinds, offs, lens }`, the pointers as heap addresses. The
+   * refusals are the faces' own, in their order: freed first, then the
+   * materialization status, then stale. Internal to columns(),
+   * strings() and stringAt(). */
+  _columns(who) {
+    this._requireNotFreed(who);
+    const m = this._mod;
+    const st = m._yeptris_wasm_tape_columns();
+    if (st !== 0) {
+      throw new Error(
+        `yeptris: tape column materialization failed (status ${st})`);
+    }
+    const cols = { count: 0, kinds: 0, offs: 0, lens: 0 };
+    const addr = tapeInfoAddr(m);
+    if (addr === 0) { // an older dist: the per-word doors, the seq by its own
+      this._requireLive(who);
+      cols.count = m._yeptris_wasm_tape_count();
+      cols.kinds = m._yeptris_wasm_tape_kinds();
+      cols.offs = m._yeptris_wasm_tape_offs();
+      cols.lens = m._yeptris_wasm_tape_lens();
+      return cols;
+    }
+    // the heap view is fetched AFTER the call (the memory may have
+    // grown, and the exported views re-bind on growth); the block's
+    // words describe the LIVE tape, so a seq of another generation is
+    // this object's refusal — read last, only after a materialize
+    const u32 = m.HEAPU32;
+    const b = addr >> 2;
+    cols.count = u32[b + 1];
+    cols.kinds = u32[b + 2];
+    cols.offs = u32[b + 3];
+    cols.lens = u32[b + 4];
+    if (u32[b] !== this._seq) {
+      throw new Error(
+        "yeptris: stale tape — a newer parseJsonTape() replaced the " +
+        "retained state; read this tape's records before parsing again");
+    }
+    return cols;
   }
 
   /** The number of records (one per token, the document boundary
@@ -1503,31 +1587,43 @@ export class JsonTape {
    * Uint32Array, lens: Uint32Array }`, one entry per record. `kinds`
    * answers TAPE_KINDS bytes; `offs`/`lens` are span starts and
    * lengths into the SOURCE for str/int/float records and container
-   * links for open/close records. */
+   * links for open/close records. The copy OUTLIVES the tape (free()
+   * and the next parse leave it untouched): the three arrays are views
+   * over ONE snapshot buffer — `kinds` at byte 0, `offs` and `lens` at
+   * 4-byte-aligned offsets after it (#97: one backing store where the
+   * three slices allocated two). Read the bytes, never the buffer. */
   columns() {
-    this._requireLive("columns");
-    const st = this._mod._yeptris_wasm_tape_columns();
-    if (st !== 0) {
-      throw new Error(
-        `yeptris: tape column materialization failed (status ${st})`);
+    const { count, kinds: kp, offs: op, lens: lp } = this._columns("columns");
+    if (count === 0 || kp === 0 || op === 0 || lp === 0) {
+      // a degenerate tape (no materialized column): three empty arrays,
+      // the shape the face always answered
+      return {
+        kinds: new Uint8Array(0),
+        offs: new Uint32Array(0),
+        lens: new Uint32Array(0),
+      };
     }
-    const count = this._mod._yeptris_wasm_tape_count();
-    // heap views fetched AFTER the calls (the memory may have grown);
-    // slice COPIES — the tape frees under these
     const u8 = this._mod.HEAPU8;
     const u32 = this._mod.HEAPU32;
-    const kinds = this._mod._yeptris_wasm_tape_kinds();
-    const offs = this._mod._yeptris_wasm_tape_offs();
-    const lens = this._mod._yeptris_wasm_tape_lens();
-    return {
-      kinds: kinds !== 0 ? u8.slice(kinds, kinds + count) : new Uint8Array(0),
-      offs: offs !== 0
-        ? u32.slice(offs >> 2, (offs >> 2) + count)
-        : new Uint32Array(0),
-      lens: lens !== 0
-        ? u32.slice(lens >> 2, (lens >> 2) + count)
-        : new Uint32Array(0),
-    };
+    const kEnd = (count + 3) & ~3; // offs/lens need 4-byte alignment
+    const snap = new ArrayBuffer(kEnd + 8 * count);
+    const kinds = new Uint8Array(snap, 0, count);
+    const offs = new Uint32Array(snap, kEnd, count);
+    const lens = new Uint32Array(snap, kEnd + 4 * count, count);
+    if (count <= SNAPSHOT_LOOP_MAX) {
+      const ow = op >> 2;
+      const lw = lp >> 2;
+      for (let i = 0; i < count; i++) {
+        kinds[i] = u8[kp + i];
+        offs[i] = u32[ow + i];
+        lens[i] = u32[lw + i];
+      }
+    } else {
+      kinds.set(u8.subarray(kp, kp + count));
+      offs.set(u32.subarray(op >> 2, (op >> 2) + count));
+      lens.set(u32.subarray(lp >> 2, (lp >> 2) + count));
+    }
+    return { kinds, offs, lens };
   }
 
   /** Convert the number records in `[from, to)` (record indices; the
@@ -1643,27 +1739,22 @@ export class JsonTape {
    * untouched): a value with a backslash unescapes through the native
    * JSON parser. Opaque on a freed/stale tape. */
   strings() {
-    this._requireLive("strings");
     const m = this._mod;
-    if (m._yeptris_wasm_tape_columns() !== 0) {
-      throw new Error("yeptris: tape column materialization failed");
-    }
-    const count = m._yeptris_wasm_tape_count();
+    const { count, kinds: kp, offs: op, lens: lp } = this._columns("strings");
     const { u8, src, text } = this._source("strings");
     // VIEWS, not copies: read here, while the tape is live (columns()
     // copies because its answer outlives the tape)
-    const kp = m._yeptris_wasm_tape_kinds();
-    const op = m._yeptris_wasm_tape_offs() >> 2;
-    const lp = m._yeptris_wasm_tape_lens() >> 2;
     const u32 = m.HEAPU32;
+    const ow = op >> 2; // the column pointers as u32 indexes
+    const lw = lp >> 2;
     const ascii = text.length === this._srcLen;
     let b = 0; // the walk's cursor
     let shift = 0; // bytes minus code units before the cursor
     const out = [];
     for (let i = 0; i < count; i++) {
       if (u8[kp + i] !== TAPE_KINDS.str) continue;
-      let o = u32[op + i];
-      let l = u32[lp + i];
+      let o = u32[ow + i];
+      let l = u32[lw + i];
       if (!ascii) {
         while (b < o) {
           const c = u8[src + b++];
@@ -1691,25 +1782,22 @@ export class JsonTape {
    * the string door is a slice). Throws RangeError unless `i` names a
    * str record. Opaque on a freed/stale tape. */
   stringAt(i) {
-    this._requireLive("stringAt");
     const m = this._mod;
-    const count = m._yeptris_wasm_tape_count();
+    // ONE crossing for the columns (#97): count, the three pointers and
+    // the stale guard ride the shim's block
+    const { count, kinds: kp, offs: op, lens: lp } = this._columns("stringAt");
     if (!Number.isInteger(i) || i < 0 || i >= count) {
       throw new RangeError(
         `yeptris: stringAt(${i}) is not a record index (the tape holds ` +
           `${count} records)`);
     }
-    if (m._yeptris_wasm_tape_columns() !== 0) {
-      throw new Error("yeptris: tape column materialization failed");
-    }
-    const kp = m._yeptris_wasm_tape_kinds();
     if (m.HEAPU8[kp + i] !== TAPE_KINDS.str) {
       throw new RangeError(
         `yeptris: stringAt(${i}) — record ${i} is not a str record`);
     }
     const u32 = m.HEAPU32;
-    const o = u32[(m._yeptris_wasm_tape_offs() >> 2) + i];
-    const l = u32[(m._yeptris_wasm_tape_lens() >> 2) + i];
+    const o = u32[(op >> 2) + i];
+    const l = u32[(lp >> 2) + i];
     const { u8, src, text } = this._source("stringAt");
     const raw = text.length === this._srcLen
       ? text.slice(o, o + l)
@@ -1771,9 +1859,48 @@ function parseJsonTapeCore(mod, json) {
  * parse, so a malformed span never reaches the tape (the lenient
  * route's deferred numbers are an engine door this face does not
  * open; convert remains the authority for `num` records). */
-export async function parseJsonTape(json) {
-  const m = await mod();
-  return parseJsonTapeCore(m, json);
+export function parseJsonTape(json) {
+  return asyncDoor(parseJsonTapeCore, json);
+}
+
+/** The folded door (#97): the parse AND its column snapshot in ONE
+ * promise — `{ tape, columns }`. `await parseJsonTape(x)` followed by
+ * `await tape.columns()` is two awaits, and on a small document the
+ * second alone is a sixth of the iteration; the tape row's own shape
+ * (parseJsonTape + columns per iteration) is what this answers in one
+ * crossing. `columns` is the very snapshot `tape.columns()` answers
+ * (byte for byte; it outlives the tape); `tape` is the live tape —
+ * strings()/convert()/free() ride it as usual. Same input doors and
+ * refusals as parseJsonTape(). */
+export function parseJsonTapeColumns(json) {
+  return asyncDoor(parseJsonTapeColumnsCore, json);
+}
+
+/** The async door over a Sync core (#97): NOT an async function, on
+ * purpose — the fixed cost of the small-document lane was a sixth promise
+ * machinery. An async body pays its own implicit promise AND `await
+ * mod()`: the cached module reached through a promise resolved with a
+ * promise, two extra microtask turns per call (~330 ns of the 142-byte
+ * lane's 2.1 us). Initialized: ONE already-resolved promise, the Sync
+ * body's errors crossing as rejections exactly as before. Cold: the
+ * lazy import's own promise carries the first call. */
+function asyncDoor(core, json) {
+  if (cached === null) {
+    return mod().then((m) => core(m, json));
+  }
+  try {
+    return Promise.resolve(core(cached, json));
+  } catch (err) {
+    return Promise.reject(err);
+  }
+}
+
+/** parseJsonTapeColumns' body: the parse, then the snapshot off the
+ * fresh tape (its columns are live and of this generation — no stale
+ * or freed refusal can land between the two). */
+function parseJsonTapeColumnsCore(mod, json) {
+  const tape = parseJsonTapeCore(mod, json);
+  return { tape, columns: tape.columns() };
 }
 
 // ---- the CBOR face (cbor.h; RFC 8949) -----------------------------------
@@ -2201,6 +2328,12 @@ export function compilePlanSync(spec) {
 /** parseJsonTape's Sync twin. Throws unless the module is initialized. */
 export function parseJsonTapeSync(json) {
   return parseJsonTapeCore(requireMod("parseJsonTapeSync"), json);
+}
+
+/** parseJsonTapeColumns' Sync twin. Throws unless the module is
+ * initialized. */
+export function parseJsonTapeColumnsSync(json) {
+  return parseJsonTapeColumnsCore(requireMod("parseJsonTapeColumnsSync"), json);
 }
 
 /** loadCbor's Sync twin. Throws unless the module is initialized. */

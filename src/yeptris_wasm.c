@@ -1858,12 +1858,32 @@ const char *yeptris_wasm_tape_source(void) { return g_tp_live ? g_tp_buf : NULL;
 EMSCRIPTEN_KEEPALIVE
 int yeptris_wasm_tape_count(void) { return g_tp_live ? (int)g_tp.count : 0; }
 
+/* The live tape's column block (yeptris-ts#97): the materialize call
+ * answers the seq, the record count and the three column pointers HERE,
+ * at a fixed address, so the host reads them straight off the heap
+ * after the ONE crossing instead of paying four more (count, kinds,
+ * offs, lens) for four 32-bit words. Valid only after a successful
+ * yeptris_wasm_tape_columns(): the words are republished on every
+ * success and never read otherwise. wasm32 addresses are 32-bit. */
+static uint32_t g_tp_info[5]; /* seq, count, kinds, offs, lens */
+
+EMSCRIPTEN_KEEPALIVE
+const uint32_t *yeptris_wasm_tape_info(void) { return g_tp_info; }
+
 EMSCRIPTEN_KEEPALIVE
 int yeptris_wasm_tape_columns(void) {
     if (!g_tp_live) {
         return YEPTRIS_ERROR_ARG;
     }
-    return yeptris_tape_columns(&g_tp) == 0 ? YEPTRIS_OK : YEPTRIS_ERROR_MEMORY;
+    if (yeptris_tape_columns(&g_tp) != 0) {
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    g_tp_info[0] = g_tp_seq;
+    g_tp_info[1] = (uint32_t)g_tp.count;
+    g_tp_info[2] = (uint32_t)(uintptr_t)g_tp.kinds;
+    g_tp_info[3] = (uint32_t)(uintptr_t)g_tp.offs;
+    g_tp_info[4] = (uint32_t)(uintptr_t)g_tp.lens;
+    return YEPTRIS_OK;
 }
 
 EMSCRIPTEN_KEEPALIVE

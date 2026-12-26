@@ -1776,6 +1776,271 @@ test("tape: an exhausted heap refuses the input instead of writing through addre
     t.free();
   });
 
+// ---- the small-document path (yeptris-ts#97) ------------------------------
+//
+// The tape row's fixed cost on a ~1 KB document was the columns() COPY
+// and the async door (the lane ran 0.30x native JSON.parse on small
+// while medium/large led 1.4-2.7x). V8 keeps a typed array of at most
+// 64 bytes on the JS heap and gives anything larger an off-heap backing
+// store (~350 ns on the measurement box), so the three slices a
+// 26-record tape answered cost ~900 ns — twice its parse; and `await
+// mod()` inside an async body cost ~330 ns more (a promise resolved
+// with a promise: two extra microtask turns). columns() now snapshots
+// into ONE backing store (three views), the shim answers
+// seq/count/pointers in one crossing, the async door is a resolved
+// promise over the Sync body, and parseJsonTapeColumns folds the two
+// awaits. These pins hold what the cut must not change: the values,
+// the outlives-the-tape snapshot, every refusal, and the per-word
+// doors an older dist still answers.
+
+// documents across the snapshot's copy threshold (SNAPSHOT_LOOP_MAX =
+// 128 records: a plain JS loop below it, set() above) and the record
+// vocabulary; the first is the serialbench js lane's small fixture
+const DOCS_97 = [
+  '{"config":{"database":{"host":"localhost","port":5432,"name":"myapp","user":"admin","password":"secret"},"cache":{"enabled":true,"ttl":3600}}}', // 26 records
+  "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30]", // 33: the u32 columns past the 64-byte line
+  JSON.stringify(Array.from({ length: 42 }, (_, i) => [i, String(i)])), // 171: set() country
+  JSON.stringify({
+    users: Array.from({ length: 60 }, (_, i) => ({
+      id: i, name: `User ${i}`, email: `u${i}@example.com`, ok: i % 2 === 0, score: i + 0.5,
+    })),
+  }), // 726
+  '{"a":"hi","n":2.5,"t":true,"f":false,"z":null,"e":{},"l":[]}',
+  NON_ASCII,
+  "42", "true", '"x"', "null",
+];
+
+test("tape: the column snapshot is one backing store that outlives the tape (#97)",
+  async () => {
+    const { parseJsonTape, TAPE_KINDS } = await import("../src/index.js");
+    const src = '{"a":"hi","n":2.5}';
+    const tape = await parseJsonTape(src);
+    const cols = tape.columns();
+    // the values (the first test's pins, complete): kinds, container
+    // links, the str/float spans
+    assert.deepEqual(Array.from(cols.kinds), [
+      TAPE_KINDS.doc, TAPE_KINDS["map-open"], TAPE_KINDS.str, TAPE_KINDS.str,
+      TAPE_KINDS.str, TAPE_KINDS.float, TAPE_KINDS.close,
+    ]);
+    assert.deepEqual(Array.from(cols.offs), [0, 6, 2, 6, 11, 14, 1]);
+    assert.deepEqual(Array.from(cols.lens), [0, 0, 1, 2, 1, 3, 0]);
+    // the layout: three views over ONE snapshot buffer — kinds at byte
+    // 0, offs 4-byte aligned after it (align4(7) = 8), lens after offs
+    assert.ok(cols.kinds instanceof Uint8Array);
+    assert.ok(cols.offs instanceof Uint32Array);
+    assert.ok(cols.lens instanceof Uint32Array);
+    assert.equal(cols.kinds.buffer, cols.offs.buffer);
+    assert.equal(cols.offs.buffer, cols.lens.buffer);
+    assert.equal(cols.kinds.byteOffset, 0);
+    assert.equal(cols.offs.byteOffset, 8);
+    assert.equal(cols.lens.byteOffset, 8 + 4 * 7);
+    assert.equal(cols.kinds.buffer.byteLength, 8 + 8 * 7);
+    assert.equal(cols.kinds.length, 7);
+    assert.equal(cols.offs.length, 7);
+    assert.equal(cols.lens.length, 7);
+    // the copy OUTLIVES the tape: free() and a newer parse leave it
+    // untouched (the contract the three slices always kept)
+    tape.free();
+    const newer = await parseJsonTape("[1,2,3]");
+    assert.deepEqual(Array.from(cols.kinds), [
+      TAPE_KINDS.doc, TAPE_KINDS["map-open"], TAPE_KINDS.str, TAPE_KINDS.str,
+      TAPE_KINDS.str, TAPE_KINDS.float, TAPE_KINDS.close,
+    ]);
+    assert.deepEqual(Array.from(cols.offs), [0, 6, 2, 6, 11, 14, 1]);
+    assert.equal(src.slice(cols.offs[3], cols.offs[3] + cols.lens[3]), "hi");
+    // every call is a FRESH snapshot: a mutation never reaches the next
+    const c1 = newer.columns();
+    assert.deepEqual(Array.from(c1.kinds), [
+      TAPE_KINDS.doc, TAPE_KINDS["seq-open"], TAPE_KINDS.int, TAPE_KINDS.int,
+      TAPE_KINDS.int, TAPE_KINDS.close,
+    ]);
+    c1.kinds[0] = 99;
+    c1.offs[2] = 4242;
+    const c2 = newer.columns();
+    assert.equal(c2.kinds[0], TAPE_KINDS.doc);
+    assert.equal(c2.offs[2], 1);
+    assert.notEqual(c1.kinds.buffer, c2.kinds.buffer);
+    newer.free();
+    // an odd count keeps the u32 views aligned (every odd length up to
+    // the threshold, then a set()-country odd length)
+    for (const n of [1, 3, 7, 127, 129, 1001]) {
+      const t = await parseJsonTape(JSON.stringify(Array.from({ length: n }, (_, i) => i)));
+      const c = t.columns();
+      assert.equal(c.kinds.length, n + 3);
+      assert.equal(c.offs.byteOffset % 4, 0);
+      assert.equal(c.lens.byteOffset % 4, 0);
+      assert.equal(c.kinds.buffer.byteLength, c.lens.byteOffset + 4 * (n + 3));
+      assert.equal(c.offs[n + 2], 1); // the close links back to the seq-open
+      assert.equal(c.lens[n + 1], String(n - 1).length); // the last int's span
+      t.free();
+    }
+  });
+
+test("tape: the #97 column block and the per-word doors answer identically (the capability probe)",
+  async () => {
+    const { parseJsonTape, wasmModule, TAPE_KINDS } = await import("../src/index.js");
+    const m = await wasmModule();
+    assert.equal(typeof m._yeptris_wasm_tape_info, "function",
+      "the dist must carry the #97 column block (rebuild with build.sh)");
+    // everything the three faces read off the columns: the words, the
+    // batch strings, the lazy stringAt(i) for every str record, convert
+    const snapshot = (tape) => {
+      const cols = tape.columns();
+      const at = [];
+      for (let i = 0; i < cols.kinds.length; i++) {
+        if (cols.kinds[i] === TAPE_KINDS.str) at.push(tape.stringAt(i));
+      }
+      return {
+        count: tape.count,
+        kinds: Array.from(cols.kinds),
+        offs: Array.from(cols.offs),
+        lens: Array.from(cols.lens),
+        strs: tape.strings(),
+        at,
+        nums: tape.convert(),
+      };
+    };
+    const info = m._yeptris_wasm_tape_info;
+    try {
+      for (const src of DOCS_97) {
+        const bytes = new TextEncoder().encode(src);
+        for (const input of [src, bytes]) {
+          // the #97 block (the dist as built)
+          const fast = snapshot(await parseJsonTape(input));
+          // the per-word doors: an older dist lacks the block
+          const legacyTape = await parseJsonTape(input);
+          delete m._yeptris_wasm_tape_info;
+          const legacy = snapshot(legacyTape);
+          m._yeptris_wasm_tape_info = info;
+          assert.deepEqual(legacy, fast, `${JSON.stringify(src.slice(0, 40))} (${input === src ? "text" : "bytes"})`);
+          assert.equal(fast.count, fast.kinds.length);
+          // and the stale guard rides the block: a newer parse refuses
+          // the older tape through the same words
+          const older = await parseJsonTape(input);
+          await parseJsonTape("{}");
+          assert.throws(() => older.columns(), /stale/);
+          assert.throws(() => older.strings(), /stale/);
+          assert.throws(() => older.stringAt(0), /stale/);
+        }
+      }
+    } finally {
+      m._yeptris_wasm_tape_info = info;
+    }
+  });
+
+test("tape: the fused read keeps every refusal — freed, stale, dead (#97)", async () => {
+  const { parseJsonTape } = await import("../src/index.js");
+  const tape = await parseJsonTape('{"a":"hi"}');
+  tape.free();
+  for (const who of [() => tape.columns(), () => tape.strings(), () => tape.stringAt(0)]) {
+    assert.throws(who, (e) => /freed/.test(e.message));
+  }
+  const stale = await parseJsonTape('{"a":"hi"}');
+  await parseJsonTape('{"b":2}');
+  assert.throws(() => stale.columns(), /stale/);
+  assert.throws(() => stale.strings(), /stale/);
+  assert.throws(() => stale.stringAt(0), /stale/);
+  // a tape replaced by a FAILED parse: the generation did not advance
+  // but the retained state is gone — the materialization refusal, the
+  // status spelled, exactly as before
+  const dead = await parseJsonTape('{"a":1}');
+  await assert.rejects(() => parseJsonTape('{"a":'));
+  for (const who of [() => dead.columns(), () => dead.strings(), () => dead.stringAt(0)]) {
+    assert.throws(who, (e) => /materialization failed \(status \d+\)/.test(e.message));
+  }
+  // the range and kind refusals ride the same read
+  const live = await parseJsonTape('{"a":"hi","n":2.5}');
+  assert.equal(live.stringAt(2), "a");
+  assert.equal(live.stringAt(3), "hi");
+  assert.throws(() => live.stringAt(5), /not a str record/);
+  assert.throws(() => live.stringAt(7), RangeError);
+  live.free();
+});
+
+test("tape: the built dist carries the #97 column block", async () => {
+  const factory = (await import("../dist/yeptris.mjs")).default;
+  const m = await factory();
+  assert.equal(typeof m._yeptris_wasm_tape_info, "function");
+  const addr = m._yeptris_wasm_tape_info();
+  assert.ok(addr > 0, "the column block answers a heap address");
+  assert.ok(addr % 4 === 0, "the block is 4-byte aligned (u32 words)");
+});
+
+test("parseJsonTapeColumns: the folded door answers the tape and its snapshot (#97)",
+  async () => {
+    const I = await import("../src/index.js");
+    const src = '{"a":"hi","n":2.5,"u":[1,2]}';
+    const plain = await I.parseJsonTape(src);
+    const want = plain.columns();
+    const wantStrs = plain.strings();
+    const wantNums = plain.convert();
+    plain.free();
+    const { tape, columns } = await I.parseJsonTapeColumns(src);
+    assert.deepEqual(Array.from(columns.kinds), Array.from(want.kinds));
+    assert.deepEqual(Array.from(columns.offs), Array.from(want.offs));
+    assert.deepEqual(Array.from(columns.lens), Array.from(want.lens));
+    assert.equal(tape.count, want.kinds.length);
+    // the tape is live and of this generation: the faces ride it
+    assert.deepEqual(tape.strings(), wantStrs);
+    assert.deepEqual(tape.convert(), wantNums);
+    assert.deepEqual(Array.from(tape.columns().offs), Array.from(want.offs));
+    // the snapshot outlives the tape, as every columns() answer does
+    tape.free();
+    assert.deepEqual(Array.from(columns.lens), Array.from(want.lens));
+    assert.throws(() => tape.columns(), /freed/);
+    // the bytes door and the Sync twin ride the same body
+    const sync = I.parseJsonTapeColumnsSync(new TextEncoder().encode(src));
+    assert.deepEqual(Array.from(sync.columns.kinds), Array.from(want.kinds));
+    assert.deepEqual(Array.from(sync.columns.offs), Array.from(want.offs));
+    assert.deepEqual(Array.from(sync.columns.lens), Array.from(want.lens));
+    assert.deepEqual(sync.tape.strings(), wantStrs);
+    sync.tape.free();
+    // the refusals are parseJsonTape's (rejected, never thrown)
+    await assert.rejects(() => I.parseJsonTapeColumns("{"), (e) => e.name === "YamlError");
+    await assert.rejects(() => I.parseJsonTapeColumns('{"a":1.2.3}'), (e) => e.name === "YamlError");
+    await assert.rejects(() => I.parseJsonTapeColumns(42), TypeError);
+    await assert.rejects(() => I.parseJsonTapeColumns(null), TypeError);
+    assert.throws(() => I.parseJsonTapeColumnsSync("{"), (e) => e.name === "YamlError");
+    assert.throws(() => I.parseJsonTapeColumnsSync(42), TypeError);
+    // the module is intact
+    const again = await I.parseJsonTapeColumns('{"k":"v"}');
+    assert.deepEqual(again.tape.strings(), ["k", "v"]);
+    again.tape.free();
+  });
+
+test("parseJsonTape: the door answers a Promise and never throws synchronously (#97)",
+  async () => {
+    const I = await import("../src/index.js");
+    await I.init(); // the cached posture — the hot door
+    for (const bad of [42, null, undefined, "{", '{"a":1.2.3}']) {
+      let p;
+      assert.doesNotThrow(() => { p = I.parseJsonTape(bad); });
+      assert.ok(p instanceof Promise, `${JSON.stringify(bad)} must answer a Promise`);
+      await assert.rejects(p, (e) => e instanceof Error);
+    }
+    const p = I.parseJsonTape('{"k":"v"}');
+    assert.ok(p instanceof Promise);
+    const tape = await p;
+    assert.deepEqual(tape.strings(), ["k", "v"]);
+    tape.free();
+    // the cold posture (a FRESH module instance): the lazy import's own
+    // promise carries the first call, then the cached posture answers
+    const fresh = await import("../src/index.js?cold-97");
+    const cold = fresh.parseJsonTape('{"k":"v"}');
+    assert.ok(cold instanceof Promise);
+    const coldTape = await cold;
+    assert.deepEqual(coldTape.strings(), ["k", "v"]);
+    coldTape.free();
+    assert.deepEqual((await fresh.parseJsonTape("[1]")).convert(), { ints: [1], floats: [] });
+    assert.deepEqual(
+      (await fresh.parseJsonTapeColumns("[1]")).columns.kinds.length, 4);
+  });
+
+test("parseJsonTapeColumnsSync refuses before init like every Sync form", async () => {
+  const fresh = await import("../src/index.js?uninitialized-97");
+  assert.throws(() => fresh.parseJsonTapeColumnsSync("{}"), /await init\(\) first/);
+});
+
 // ---- the CBOR face (cbor.h; RFC 8949; issue #70) -------------------------
 //
 // The binary face, the wasm twin of the ruby `Yeptris::CBOR` / py
