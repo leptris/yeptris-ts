@@ -177,7 +177,9 @@ export const TAPE_KINDS: Readonly<{
 /** One column materialization: three parallel arrays, one entry per
  * record. `kinds` answers TAPE_KINDS bytes; `offs`/`lens` are span
  * starts and lengths into the SOURCE for str/int/float records and
- * container links (matching open/close) for open/close records. */
+ * container links (matching open/close) for open/close records. The
+ * three arrays are views over ONE snapshot buffer (`kinds` at byte 0,
+ * `offs` and `lens` after it) — read the bytes, never the buffer. */
 export interface TapeColumns {
   kinds: Uint8Array;
   offs: Uint32Array;
@@ -194,7 +196,8 @@ export declare class JsonTape {
    *  record included). */
   get count(): number;
   /** The three parallel columns, materialized and copied out of the
-   *  heap. */
+   *  heap — the copy outlives the tape (free() and the next parse leave
+   *  it untouched). */
   columns(): TapeColumns;
   /** Every str record's value, decoded and unescaped — dense, one
    *  entry per str record in tape order (keys and values both: a
@@ -227,6 +230,16 @@ export declare class JsonTape {
  * YamlError with line/column on malformed input (the strict route
  * validates the number grammar at parse). */
 export declare function parseJsonTape(json: string | Bytes): Promise<JsonTape>;
+
+/** The folded door: the parse AND its column snapshot in ONE promise
+ *  (`await parseJsonTape(x)` + `await tape.columns()` is two awaits —
+ *  on a small document the second alone is a sixth of the iteration).
+ *  `columns` is the very snapshot `tape.columns()` answers; `tape` is
+ *  the live tape (strings()/convert()/free() ride it as usual). Same
+ *  input doors and refusals as parseJsonTape(). */
+export declare function parseJsonTapeColumns(
+  json: string | Bytes,
+): Promise<{ tape: JsonTape; columns: TapeColumns }>;
 
 // ---- the CBOR face (cbor.h; RFC 8949) -----------------------------------
 
@@ -542,6 +555,12 @@ export declare function compilePlanSync(spec: object | string): Plan;
 /** parseJsonTape's Sync twin (string or UTF-8 bytes input). Throws
  *  unless the module is initialized. */
 export declare function parseJsonTapeSync(json: string | Bytes): JsonTape;
+
+/** parseJsonTapeColumns' Sync twin. Throws unless the module is
+ *  initialized. */
+export declare function parseJsonTapeColumnsSync(
+  json: string | Bytes,
+): { tape: JsonTape; columns: TapeColumns };
 
 /** loadCbor's Sync twin. Throws unless the module is initialized. */
 export declare function loadCborSync(
