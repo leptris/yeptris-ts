@@ -346,7 +346,15 @@ function runFamilyValidate(mod, input, kind) {
 
 function runJsonSchemaValidate(mod, schemaBytes, input) {
   const [sptr, slen] = cstr(mod, schemaBytes);
-  const [ptr, len] = cstr(mod, input);
+  let ptr, len;
+  try {
+    [ptr, len] = cstr(mod, input);
+  } catch (err) {
+    // the input's heapAlloc refused: release the schema span before
+    // propagating (a throw between the two cstr calls used to leak it)
+    freeCstr(mod, sptr);
+    throw err;
+  }
   try {
     const st = mod._yeptris_wasm_json_schema_validate(sptr, slen, ptr, len);
     if (st === ST_OK || st === ST_SCHEMA_ERROR) return drainReport(mod, st);
@@ -1657,8 +1665,18 @@ export class JsonTape {
     }
     const cols = this.columns(); // the kinds view drives the dense answer
     const bufN = count > 0 ? count : 1;
-    const ivals = this._mod._malloc(bufN * 8);
-    const dvals = this._mod._malloc(bufN * 8);
+    // heapAlloc, not raw _malloc: a refused allocation answers 0, and
+    // zeroing/writing through address 0 would corrupt the wasm stack
+    // bottom instead of failing (the cstr note). The second refusal
+    // releases the first span.
+    const ivals = heapAlloc(this._mod, bufN * 8);
+    let dvals;
+    try {
+      dvals = heapAlloc(this._mod, bufN * 8);
+    } catch (err) {
+      this._mod._yeptris_wasm_free(ivals);
+      throw err;
+    }
     try {
       // record-index-parallel slots, zeroed: the engine writes only
       // the number records' slots, the untouched ones read 0
