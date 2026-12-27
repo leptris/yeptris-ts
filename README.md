@@ -46,6 +46,54 @@ const yaml = await dump({ name: "yeptris", langs: ["c", "rust"] });
 | `version()` | The libyeptris version string. |
 | `wasmModule()` | The cached wasm module instance (diagnostics: heap/memory inspection, the engine's raw exports). |
 | `init()` | Initializes the wasm module (idempotent) — what unlocks the `*Sync` forms. |
+| `eachDocument(input, options?)` | The tolerant per-document walk as an async generator of `{ document, index, error }` items (`document` XOR `error`). A string rides the one-shot walk; bytes, a `ReadableStream`, or any (async) iterable of `Uint8Array`/`string` chunks ride the streaming walk below (same items, same options: `schema` `"core"`/`"json"`, `max_depth`). A failed document carries its own line/column and the walk resumes at the next `---` marker. |
+| `loadAllAsync(input)` | `loadAll` over the async input door: every document as a value, in stream order, chunk by chunk. All-or-nothing — `YamlError` on the first failed document. |
+| `loadAsync(input)` | `load` over the async input door: the FIRST document, then the stream is released (a malformed later document is never read). An empty stream answers `undefined`. |
+| `eachEvent(input)` | `events()` as an async iterator over the same input door: `for await (const ev of eachEvent(stream))`. Events arrive as each document seals — the recorder's bulk drain, per chunk. `YamlError` with stream-global line/column on malformed input. |
+
+### Streaming (Web Streams and async iterators; #101)
+
+The async faces consume a stream without ever buffering it whole:
+a WHATWG `ReadableStream<Uint8Array>` (or `<string>`), any async or
+sync iterable of chunks (an async generator, a Node `Readable`), a
+plain `Uint8Array`/`Buffer`/`ArrayBuffer`/typed view (one chunk), or a
+string. The recorder's chunked feed seals each document at its
+boundary and the engine's stream iterator frames it — a document is
+yielded the moment it is complete, and the pending window holds one
+document at a time (bounded by the largest document, never the
+stream). Breaking out of the `for await` early frees every wasm span
+(the generator's `finally`) and cancels the reader.
+
+```js
+import { eachDocument, loadAllAsync, loadAsync, eachEvent } from "yeptris";
+
+const res = await fetch("https://example.test/stream.yaml");
+
+// one document at a time, tolerant of a bad frame (like eachDocument(string))
+for await (const { document, index, error } of eachDocument(res.body)) {
+  if (error) console.warn(`document ${index}: ${error.message}`);
+  else use(document);
+}
+
+// the whole stream as an array (all-or-nothing: YamlError on a bad document)
+const docs = await loadAllAsync(fs.createReadStream("many.yaml"));
+
+// the first document only; the stream is cancelled as soon as its boundary seals
+const first = await loadAsync(new Response(yamlText).body);
+
+// the normalized event stream, as an async iterator
+for await (const ev of eachEvent(asyncGeneratorOfChunks())) {
+  if (ev.type === "scalar") console.log(ev.value);
+}
+```
+
+Every chunk split of the same bytes answers the same documents
+(chunk-boundary fuzz in `test/test.mjs`). Events and documents arrive
+as their boundary seals — the engine's stepping parses a document at
+its boundary, so a single-document stream yields at its end. The
+one-shot faces (`load`, `loadAll`, `events`, and their `*Sync` twins)
+keep their signatures: a plain string is one-shot, and streaming input
+goes through the async faces above.
 
 ### Sync postures
 

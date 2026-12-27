@@ -408,6 +408,33 @@ export declare function events(
   options?: Record<string, unknown>,
 ): Promise<YamlEvent[]>;
 
+// ---- the streaming faces (yeptris-ts#101) -------------------------------
+
+/** The WHATWG ReadableStream door, spelled structurally so no lib.dom
+ * / @types/node augmentations are required: any ReadableStream over
+ * Uint8Array (or string) chunks satisfies it (getReader() with a
+ * read()/cancel()/releaseLock() reader). */
+export interface ByteStream {
+  getReader(): {
+    read(): Promise<{ done: boolean; value?: Uint8Array | string | undefined }>;
+    cancel(reason?: unknown): Promise<void>;
+    releaseLock(): void;
+  };
+}
+
+/** A stream of YAML chunks: a ReadableStream, any async iterable
+ * (an async generator, a Node Readable in for-await mode, ...), or any
+ * sync iterable (an array) of Uint8Array/Buffer/string chunks. */
+export type StreamChunks =
+  | ByteStream
+  | AsyncIterable<Uint8Array | string>
+  | Iterable<Uint8Array | string>;
+
+/** The async load faces' input door: a stream of chunks, one buffer
+ * (Uint8Array/Buffer/ArrayBuffer/typed-array or DataView view), or a
+ * string (encoded to one chunk). */
+export type StreamSource = StreamChunks | Bytes | string;
+
 /** One step of the tolerant stream walk (eachDocument): a valid
  * document or a failed one, in stream order. The two shapes are
  * exclusive — `document` is present (and `error` undefined) exactly
@@ -445,11 +472,48 @@ export interface EachDocumentOptions {
  * Lazy: nothing parses until iteration starts. Documents materialize
  * through load's serialize door (the engine's default, schema 1.2
  * core). options selects the resolver family and the per-frame depth
- * cap (ruby/py parity). */
+ * cap (ruby/py parity).
+ *
+ * input (yeptris-ts#101): a string rides the one-shot walk unchanged;
+ * bytes (Uint8Array/Buffer/ArrayBuffer/view) ride as a one-chunk
+ * stream; a ReadableStream, or any (async) iterable of
+ * Uint8Array/string chunks, is parsed CHUNK BY CHUNK over the
+ * recorder's chunked feed — the whole stream is never buffered (the
+ * window holds the current document only) and a document is yielded
+ * the moment its boundary is sealed. Same items, same indices, same
+ * options on every door. */
 export declare function eachDocument(
-  yaml: string,
+  input: string | StreamSource,
   options?: EachDocumentOptions,
 ): AsyncGenerator<EachDocumentResult, void, undefined>;
+
+/** loadAll's streaming twin over the async input door (a
+ * ReadableStream / async iterable of chunks, bytes, or a string):
+ * EVERY document as a JavaScript value, in stream order. Chunked: the
+ * whole stream is never buffered (the window holds one document at a
+ * time) and a document is yielded as soon as its boundary is sealed.
+ * All-or-nothing like loadAll — the first failed document raises
+ * YamlError with the failed document's own line/column. An empty or
+ * comment-only stream answers []. */
+export declare function loadAllAsync(input: StreamSource): Promise<unknown[]>;
+
+/** load's streaming twin: the FIRST document as a JavaScript value.
+ * The stream is released (cancelled / returned) the moment the first
+ * document's boundary is sealed — a malformed later document is never
+ * read. An empty or comment-only stream answers undefined; a
+ * malformed first document raises YamlError with its line/column. */
+export declare function loadAsync(input: StreamSource): Promise<unknown>;
+
+/** events()'s async-iterator twin over the recorder's bulk drain:
+ * yields every YamlEvent of the stream, in stream order, as each
+ * chunk's drain arrives (the engine's stepping parses a document at
+ * its boundary, so a single-document stream yields at the end). Input
+ * doors are loadAllAsync's. A malformed stream raises YamlError with
+ * the engine's stream-global line/column. Breaking out early frees
+ * the recorder. */
+export declare function eachEvent(
+  input: StreamSource,
+): AsyncGenerator<YamlEvent, void, undefined>;
 
 /** Options for dump (js-yaml parity names over emit.h's
  * yeptris_emit_options). `indent` and `flowLevel` have no engine

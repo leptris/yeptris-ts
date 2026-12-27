@@ -1202,6 +1202,477 @@ test("eachDocument: the capability probe refuses options on a stale shim", async
   assert.deepEqual(items, ["0o7"]);
 });
 
+// ---- the streaming faces (Web Streams + async iterators; #101) ------------
+//
+// Web Streams + async iterators over the recorder's chunked feed: the
+// recorder seals each document at its boundary (the DOCUMENT_END count
+// of a feed's drain), the engine's stream iterator frames and
+// materializes it, and the host's window carries only the current
+// document. The law these tests pin: EVERY chunk split of the same
+// bytes answers the same documents (and the same items, errors
+// included) as the one-shot walk, and every wasm span frees on every
+// path — a consumer's early break included.
+
+const STREAM_OK = await (async () => {
+  const { wasmModule } = await import("../src/index.js");
+  try {
+    const m = await wasmModule();
+    return typeof m._yeptris_wasm_stream_open === "function";
+  } catch {
+    return false; // no buildable dist: every other test fails already
+  }
+})();
+const STREAM_SKIP = !STREAM_OK &&
+  "the loaded wasm predates the streaming faces (capability probe — rebuild with build.sh)";
+
+const streamEnc = new TextEncoder();
+
+/** A ReadableStream that enqueues `chunks` in order and closes. The
+ * optional hooks let a test see the consumer's cancel/release. */
+function streamOf(chunks, hooks = {}) {
+  let i = 0;
+  return new ReadableStream({
+    pull(c) {
+      hooks.pulls = (hooks.pulls ?? 0) + 1;
+      if (i < chunks.length) c.enqueue(chunks[i++]);
+      else c.close();
+    },
+    cancel(reason) {
+      hooks.cancelled = true;
+    },
+  });
+}
+
+/** Fixed-size chunking of `bytes`. */
+function fixedChunks(bytes, n) {
+  const out = [];
+  for (let i = 0; i < bytes.length; i += n) out.push(bytes.subarray(i, i + n));
+  return out;
+}
+
+/** Every TWO-WAY split of `bytes` (one chunk boundary at each offset). */
+function everySplit(bytes) {
+  const out = [];
+  for (let at = 1; at < bytes.length; at++) {
+    out.push([bytes.subarray(0, at), bytes.subarray(at)]);
+  }
+  return out;
+}
+
+async function collectAll(gen) {
+  const out = [];
+  for await (const x of gen) out.push(x);
+  return out;
+}
+const docsOf = (items) => items.map((i) => i.document);
+const errsOf = (items) => items.map((i) => i.error !== undefined);
+
+// The representative docs the chunk-boundary fuzz splits every way
+// (the issue's acceptance list: multi-document YAML, anchors, a block
+// scalar, JSON — plus the boundary shapes the framing must keep).
+const STREAM_CORPUS = {
+  "multi-document YAML": "name: yeptris\nflow: [1, 2]\n---\n- a\n- b\n---\n~\n",
+  "anchors, aliases and merge": "base: &b {x: 1, y: [2, 3]}\nderived:\n  <<: *b\n  z: !custom \"q\"\nlist: [*b, *b]\n",
+  "block scalar": "text: |\n  line one\n  line two\n\nfolded: >-\n  a\n  b\n---\nafter: 1\n",
+  "strict JSON": '{"b":1,"1":2,"a":[true,false,null,1.5,"xé"],"esc":"\\n\\u00e9"}',
+  "empty documents": "--- 1\n---\n---\n--- 'x'\n",
+  "comments and directives": "%YAML 1.2\n---\na: 1\n# mid\n---\n# only comment\n---\nb: 2\n# trailing\n",
+  "explicit ends": "a: 1\n...\n---\nb: 2\n...\n",
+  "CRLF breaks": "a: 1\r\n---\r\nb: 2\r\n",
+  "non-ASCII": 'nom: "café"\nemoji: " rocket"\n---\n"ünïcödé": [1, 2]\n',
+  "multi-line flow": "a: [1,\n  2,\n  3]\n---\nb: {x: 1,\n  y: 2}\n",
+  "UTF-8 BOM": "﻿a: 1\n---\nb: 2\n",
+  "root block scalar": "--- |\n  text\n  more\n---\nb: 2\n",
+};
+
+// The tolerant-resync docs: the stream walk keeps the valid documents
+// around a bad frame exactly like eachDocument(string).
+const STREAM_TOLERANT = {
+  "a bad middle frame": "--- ok_one\n--- {{{{ bad\n--- ok_two\n",
+  "a bad first frame": "{{{{ bad\n--- ok_two\n",
+  "a quoted marker": "\"line one\n---\nline two\"\n---\nok: 1\n",
+  "a deep unrecoverable tail": "--- [1]\n" + "[".repeat(1200) + "]".repeat(1200) + "\n",
+};
+
+test("streams: every chunk split of a stream answers the one-shot walk's items",
+  { skip: STREAM_SKIP }, async () => {
+    const { eachDocument, loadAll, loadAllAsync, events, eachEvent } =
+      await import("../src/index.js");
+    for (const [name, src] of Object.entries(STREAM_CORPUS)) {
+      const bytes = streamEnc.encode(src);
+      const oneShot = await collectAll(eachDocument(src));
+      const oneShotAll = await loadAll(src);
+      const oneShotEvents = await events(src);
+      const runs = [
+        fixedChunks(bytes, 1),
+        fixedChunks(bytes, 2),
+        fixedChunks(bytes, 3),
+        fixedChunks(bytes, 5),
+        fixedChunks(bytes, 64),
+        [bytes], // one chunk — the whole-buffer shape
+        ...everySplit(bytes), // every two-way split
+      ];
+      for (const chunks of runs) {
+        const items = await collectAll(eachDocument(streamOf(chunks)));
+        assert.deepEqual(docsOf(items), docsOf(oneShot), `${name}: documents (${chunks.length} chunks)`);
+        assert.deepEqual(errsOf(items), errsOf(oneShot), `${name}: error slots (${chunks.length} chunks)`);
+        assert.deepEqual(items.map((i) => i.index), oneShot.map((i) => i.index), `${name}: indices`);
+        // loadAllAsync is the same walk, all-or-nothing
+        assert.deepEqual(await loadAllAsync(streamOf(chunks)), oneShotAll,
+                         `${name}: loadAllAsync (${chunks.length} chunks)`);
+        // eachEvent is the same drain as events(), chunk by chunk
+        assert.deepEqual(await collectAll(eachEvent(streamOf(chunks))), oneShotEvents,
+                         `${name}: eachEvent (${chunks.length} chunks)`);
+      }
+    }
+  });
+
+test("streams: the tolerant walk keeps valid documents around a bad frame at every split",
+  { skip: STREAM_SKIP }, async () => {
+    const { eachDocument } = await import("../src/index.js");
+    for (const [name, src] of Object.entries(STREAM_TOLERANT)) {
+      const bytes = streamEnc.encode(src);
+      const oneShot = await collectAll(eachDocument(src));
+      for (const chunks of [
+        fixedChunks(bytes, 1),
+        fixedChunks(bytes, 3),
+        fixedChunks(bytes, 7),
+        ...everySplit(bytes),
+      ]) {
+        const items = await collectAll(eachDocument(streamOf(chunks)));
+        assert.deepEqual(docsOf(items), docsOf(oneShot), `${name}: documents`);
+        assert.deepEqual(errsOf(items), errsOf(oneShot), `${name}: error slots`);
+        assert.deepEqual(
+          items.map((i) => (i.error ? [i.error.name, i.error.line, i.error.column] : null)),
+          oneShot.map((i) => (i.error ? [i.error.name, i.error.line, i.error.column] : null)),
+          `${name}: the failed frame's own line/column`,
+        );
+      }
+    }
+  });
+
+test("streams: the exotic breaks (NEL/LS/PS, CRLF in quotes) never misalign the window",
+  { skip: STREAM_SKIP }, async () => {
+    const { eachDocument, loadAll, loadAllAsync } = await import("../src/index.js");
+    const NEL = "", LS = " ", PS = " ";
+    const cases = {
+      "NEL breaks": `a: 1${NEL}---${NEL}b: 2${NEL}`,
+      "LS breaks": `a: 1${LS}---${LS}b: 2${LS}`,
+      "PS breaks": `a: 1${PS}---${PS}b: 2${PS}`,
+      "LS inside a quoted scalar": `q: "x${LS}  y"${LS}---${LS}b: 2${LS}`,
+      "CRLF inside a quoted scalar": 'q: "x\r\n  y"\r\n---\r\nb: 2\r\n',
+      "a lone CR break": "a: 1\r---\rb: 2\r",
+    };
+    for (const [name, src] of Object.entries(cases)) {
+      const bytes = streamEnc.encode(src);
+      const want = await loadAll(src);
+      for (const chunks of [fixedChunks(bytes, 1), fixedChunks(bytes, 2), fixedChunks(bytes, 5)]) {
+        const items = await collectAll(eachDocument(streamOf(chunks)));
+        assert.deepEqual(docsOf(items), want, `${name}: eachDocument`);
+        assert.deepEqual(await loadAllAsync(streamOf(chunks)), want, `${name}: loadAllAsync`);
+      }
+    }
+  });
+
+test("streams: every input door (bytes, string, async iterable, sync iterable) answers alike",
+  { skip: STREAM_SKIP }, async () => {
+    const { eachDocument, loadAllAsync, loadAsync, eachEvent } = await import("../src/index.js");
+    const src = "name: yeptris\nflow: [1, 2]\n---\n- a\n- b\n";
+    const bytes = streamEnc.encode(src);
+    const want = docsOf(await collectAll(eachDocument(src)));
+    // factories: a generator/stream is single-use — each door is built
+    // fresh per face
+    const doors = {
+      "Uint8Array": () => bytes,
+      "ArrayBuffer": () => bytes.slice().buffer,
+      "DataView": () => new DataView(bytes.slice().buffer),
+      "string": () => src,
+      "sync array of chunks": () => fixedChunks(bytes, 3),
+      "async generator": () => (async function* () {
+        for (const ch of fixedChunks(bytes, 4)) yield ch;
+      })(),
+      "async iterable object": () => ({
+        [Symbol.asyncIterator]() {
+          let i = 0;
+          const chunks = fixedChunks(bytes, 2);
+          return { next: async () => (i < chunks.length ? { value: chunks[i++], done: false } : { done: true }) };
+        },
+      }),
+      "ReadableStream of string chunks": () => streamOf([...src].map((c) => c)),
+      "async iterable of string chunks": () => (async function* () {
+        for (const c of src.match(/.{1,5}/gs) ?? []) yield c;
+      })(),
+    };
+    for (const [name, make] of Object.entries(doors)) {
+      assert.deepEqual(docsOf(await collectAll(eachDocument(make()))), want, name);
+      assert.deepEqual(await loadAllAsync(make()), want, `loadAllAsync: ${name}`);
+    }
+    assert.deepEqual(await loadAsync(streamOf(fixedChunks(bytes, 1))), want[0]);
+    assert.equal((await collectAll(eachEvent(streamOf(fixedChunks(bytes, 2))))).length,
+      (await collectAll(eachEvent(src))).length);
+  });
+
+test("streams: ReadableStream inputs that are Buffers (Node's chunk type) ride the same door",
+  { skip: STREAM_SKIP }, async () => {
+    const { loadAllAsync } = await import("../src/index.js");
+    const src = "a: 1\n---\nb: 2\n";
+    const buf = Buffer.from(src, "utf8");
+    assert.deepEqual(await loadAllAsync(streamOf([buf.subarray(0, 5), buf.subarray(5)])),
+      [{ a: 1 }, { b: 2 }]);
+    assert.deepEqual(await loadAllAsync(buf), [{ a: 1 }, { b: 2 }]);
+  });
+
+test("streams: loadAllAsync is all-or-nothing (YamlError with line/column)",
+  { skip: STREAM_SKIP }, async () => {
+    const { loadAllAsync } = await import("../src/index.js");
+    const src = "--- ok\n--- {{{{ bad\n--- ok_two\n";
+    await assert.rejects(
+      () => loadAllAsync(streamOf(fixedChunks(streamEnc.encode(src), 3))),
+      (e) => e.name === "YamlError" && e.line >= 2 && e.column >= 1,
+    );
+    // an empty / comment-only stream answers []
+    assert.deepEqual(await loadAllAsync(streamOf([])), []);
+    assert.deepEqual(await loadAllAsync("# nothing\n"), []);
+  });
+
+test("streams: loadAsync answers the first document and releases the stream",
+  { skip: STREAM_SKIP }, async () => {
+    const { loadAsync } = await import("../src/index.js");
+    const hooks = {};
+    const chunks = fixedChunks(streamEnc.encode("a: 1\n---\nb: 2\n---\nc: 3\n"), 4);
+    const first = await loadAsync(streamOf(chunks, hooks));
+    assert.deepEqual(first, { a: 1 });
+    assert.equal(hooks.cancelled, true, "the stream was cancelled at the first document");
+    // a malformed LATER document is never read
+    const bad = "a: 1\n---\n{{{{ bad\n";
+    assert.deepEqual(await loadAsync(streamOf(fixedChunks(streamEnc.encode(bad), 2))), { a: 1 });
+    // a malformed FIRST document raises with its position
+    await assert.rejects(
+      () => loadAsync(streamOf(fixedChunks(streamEnc.encode("a: [1,\n"), 2))),
+      (e) => e.name === "YamlError" && e.line >= 1,
+    );
+    // an empty stream answers undefined
+    assert.equal(await loadAsync(streamOf([])), undefined);
+  });
+
+test("streams: eachEvent yields the events() vocabulary and carries line/col on errors",
+  { skip: STREAM_SKIP }, async () => {
+    const { eachEvent, events } = await import("../src/index.js");
+    // the cross-runtime fixture set: every valid case, chunked by hand
+    for (const fixture of FIXTURES.cases) {
+      if (fixture.error) continue;
+      const bytes = streamEnc.encode(fixture.input);
+      const got = await collectAll(eachEvent(streamOf(fixedChunks(bytes, 1))));
+      assert.deepEqual(got, fixture.events, fixture.name);
+      assert.deepEqual(got, await events(fixture.input), `${fixture.name}: equals events()`);
+    }
+    // the malformed fixture: the recorder's stream-global 1-based mark
+    const bad = FIXTURES.cases.find((c) => c.error);
+    await assert.rejects(
+      () => collectAll(eachEvent(streamOf(fixedChunks(streamEnc.encode(bad.input), 2)))),
+      (e) => e.name === "YamlError" && e.line === bad.error.line && e.column === bad.error.column,
+    );
+    // an error after a sealed document carries the position in the stream
+    await assert.rejects(
+      () => collectAll(eachEvent(streamOf(fixedChunks(
+        streamEnc.encode("a: 1\n---\nb: [1,\n"), 3)))),
+      (e) => e.name === "YamlError" && e.line >= 3,
+    );
+    // scalar values and tags ride the same normalized shapes
+    const evs = await collectAll(eachEvent('k: 1\nf: 1.5\nb: true\nn: null\nq: "x"\n'));
+    const kinds = evs.filter((e) => e.type === "scalar").map((e) => [e.value, e.tagId]);
+    assert.deepEqual(kinds, [["k", "str"], ["1", "int"], ["f", "str"], ["1.5", "float"],
+      ["b", "str"], ["true", "bool"], ["n", "str"], ["null", "null"], ["q", "str"], ["x", "str"]]);
+  });
+
+test("streams: an early break frees the recorder, cancels the reader and keeps the heap flat",
+  { skip: STREAM_SKIP }, async () => {
+    const { eachDocument, eachEvent, loadAsync, wasmModule } = await import("../src/index.js");
+    const mod = await wasmModule();
+    const src = "a: 1\n---\nb: 2\n---\nc: 3\n";
+    const bytes = streamEnc.encode(src);
+    const hooks = {};
+    // warm up: the first walk grows the heap to its high-water mark
+    for (let i = 0; i < 4; i++) {
+      for await (const it of eachDocument(streamOf(fixedChunks(bytes, 2)))) void it;
+    }
+    const before = mod.HEAPU8.length;
+    for (let i = 0; i < 100; i++) {
+      const h = {};
+      for await (const it of eachDocument(streamOf(fixedChunks(bytes, 2), h))) {
+        void it;
+        break; // break at the FIRST document — the generator's finally owns the frees
+      }
+      assert.equal(h.cancelled, true, "the reader was cancelled on the early break");
+    }
+    assert.equal(mod.HEAPU8.length, before,
+      "the wasm heap grew across early-break stream walks (a recorder or framer leaked)");
+    // the shim has 8 stream slots: 100 early breaks without a free would
+    // have exhausted them long ago — the walk after them still answers
+    const items = await collectAll(eachDocument(streamOf(fixedChunks(bytes, 3))));
+    assert.deepEqual(docsOf(items), [{ a: 1 }, { b: 2 }, { c: 3 }]);
+    // the same for eachEvent and loadAsync early releases
+    for (let i = 0; i < 20; i++) {
+      for await (const ev of eachEvent(streamOf(fixedChunks(bytes, 2)))) {
+        void ev;
+        break;
+      }
+      await loadAsync(streamOf(fixedChunks(bytes, 2)));
+    }
+    assert.equal(mod.HEAPU8.length, before, "the wasm heap grew across early-break eachEvent/loadAsync");
+    // an early break inside a ReadableStream also reaches the source's cancel
+    void hooks;
+  });
+
+test("streams: no heap growth after an early-break loop under --expose-gc",
+  { skip: STREAM_SKIP || (globalThis.gc ? false : "run with --expose-gc for the RSS sanity") },
+  async () => {
+    const { eachDocument } = await import("../src/index.js");
+    const bytes = streamEnc.encode("a: 1\n---\nb: 2\n");
+    for (let i = 0; i < 10; i++) {
+      for await (const it of eachDocument(streamOf(fixedChunks(bytes, 1)))) void it;
+    }
+    globalThis.gc();
+    const before = process.memoryUsage().heapUsed;
+    for (let i = 0; i < 100; i++) {
+      for await (const it of eachDocument(streamOf(fixedChunks(bytes, 1)))) {
+        void it;
+        break;
+      }
+    }
+    globalThis.gc();
+    const grew = process.memoryUsage().heapUsed - before;
+    assert.ok(grew < 32 * 1024 * 1024, `JS heap grew by ${grew} bytes across early-break walks`);
+  });
+
+test("streams: the options door rides the stream walk (schema, max_depth)",
+  { skip: STREAM_SKIP }, async () => {
+    const { eachDocument } = await import("../src/index.js");
+    const src = "--- True\n--- FALSE\n--- ~\n--- true\n--- 1.5\n";
+    const bytes = streamEnc.encode(src);
+    const core = await collectAll(eachDocument(streamOf(fixedChunks(bytes, 2))));
+    const coreString = await collectAll(eachDocument(src));
+    assert.deepEqual(core, coreString);
+    assert.deepEqual(docsOf(core), [true, false, null, true, 1.5]);
+    const json = await collectAll(
+      eachDocument(streamOf(fixedChunks(bytes, 2)), { schema: "json" }));
+    assert.deepEqual(docsOf(json), docsOf(await collectAll(eachDocument(src, { schema: "json" }))));
+    assert.deepEqual(docsOf(json), ["True", "FALSE", "~", true, 1.5]);
+    // max_depth: the deep frame fails as ITS item and the walk continues
+    const deep = "--- " + "[".repeat(50) + "]".repeat(50) + "\n--- recovered\n";
+    const deepBytes = streamEnc.encode(deep);
+    const capped = await collectAll(
+      eachDocument(streamOf(fixedChunks(deepBytes, 5)), { max_depth: 10 }));
+    const cappedString = await collectAll(eachDocument(deep, { max_depth: 10 }));
+    assert.deepEqual(docsOf(capped), docsOf(cappedString));
+    assert.equal(capped.length, 2);
+    assert.ok(capped[0].error instanceof Error);
+    assert.match(capped[0].error.message, /depth/);
+    assert.equal(capped[1].document, "recovered");
+    // the options door stays strict on the stream door too
+    await assert.rejects(
+      () => collectAll(eachDocument(streamOf(fixedChunks(bytes, 2)), { schema: "compat" })),
+      /schema must be/);
+  });
+
+test("streams: two interleaved walks do not clobber each other",
+  { skip: STREAM_SKIP }, async () => {
+    const { eachDocument, eachEvent } = await import("../src/index.js");
+    const a = "a1: 1\n---\na2: 2\n---\na3: 3\n";
+    const b = "- b1\n---\n- b2\n";
+    const ia = eachDocument(streamOf(fixedChunks(streamEnc.encode(a), 2)))[Symbol.asyncIterator]();
+    const ib = eachDocument(streamOf(fixedChunks(streamEnc.encode(b), 3)))[Symbol.asyncIterator]();
+    const gotA = [];
+    const gotB = [];
+    for (;;) {
+      const [ra, rb] = await Promise.all([ia.next(), ib.next()]);
+      if (!ra.done) gotA.push(ra.value.document);
+      if (!rb.done) gotB.push(rb.value.document);
+      if (ra.done && rb.done) break;
+    }
+    assert.deepEqual(gotA, [{ a1: 1 }, { a2: 2 }, { a3: 3 }]);
+    assert.deepEqual(gotB, [["b1"], ["b2"]]);
+    // an events walk interleaved with a document walk
+    const ie = eachEvent(streamOf(fixedChunks(streamEnc.encode(a), 4)))[Symbol.asyncIterator]();
+    const id = eachDocument(streamOf(fixedChunks(streamEnc.encode(b), 4)))[Symbol.asyncIterator]();
+    const [evs, docs] = await Promise.all([
+      (async () => { const o = []; for (;;) { const r = await ie.next(); if (r.done) break; o.push(r.value); } return o; })(),
+      (async () => { const o = []; for (;;) { const r = await id.next(); if (r.done) break; o.push(r.value.document); } return o; })(),
+    ]);
+    assert.equal(evs.length, (await collectAll(eachEvent(a))).length);
+    assert.deepEqual(docs, [["b1"], ["b2"]]);
+  });
+
+test("streams: input and chunk validation is loud", { skip: STREAM_SKIP }, async () => {
+  const { eachDocument, loadAllAsync, eachEvent } = await import("../src/index.js");
+  await assert.rejects(
+    () => collectAll(eachDocument({})), /takes a string, Uint8Array/);
+  await assert.rejects(() => loadAllAsync(42), /takes a string, Uint8Array/);
+  await assert.rejects(
+    () => collectAll(eachEvent(streamOf([42]))), /stream chunks must be Uint8Array/);
+  await assert.rejects(
+    () => collectAll(eachDocument(streamOf([{ nope: 1 }]))), /stream chunks must be Uint8Array/);
+  await assert.rejects(
+    () => collectAll(eachDocument(null)), /needs an input/);
+});
+
+test("streams: the capability probe refuses a stale dist", { skip: STREAM_SKIP }, async () => {
+  const { eachDocument, loadAllAsync, eachEvent, wasmModule } = await import("../src/index.js");
+  const mod = await wasmModule();
+  const realOpen = mod._yeptris_wasm_stream_open;
+  mod._yeptris_wasm_stream_open = undefined;
+  try {
+    await assert.rejects(
+      () => collectAll(eachDocument(streamOf([streamEnc.encode("a: 1\n")]))),
+      /streaming faces \(stale artifact\)/);
+    await assert.rejects(() => loadAllAsync("a: 1\n"), /streaming faces/);
+    await assert.rejects(() => collectAll(eachEvent("a: 1\n")), /streaming faces/);
+    // the string one-shot walk is untouched by the probe
+    const items = await collectAll(eachDocument("--- 1\n--- 2\n"));
+    assert.deepEqual(docsOf(items), [1, 2]);
+  } finally {
+    mod._yeptris_wasm_stream_open = realOpen;
+  }
+  // the export is back: the stream faces answer again
+  assert.deepEqual(await loadAllAsync(streamOf(fixedChunks(streamEnc.encode("a: 1\n"), 2))),
+    [{ a: 1 }]);
+});
+
+test("streams: the built dist carries the streaming exports", async () => {
+  const factory = (await import("../dist/yeptris.mjs")).default;
+  const m = await factory();
+  for (const fn of ["_yeptris_wasm_stream_open", "_yeptris_wasm_stream_feed",
+                    "_yeptris_wasm_stream_sealed", "_yeptris_wasm_stream_count",
+                    "_yeptris_wasm_stream_records", "_yeptris_wasm_stream_arena",
+                    "_yeptris_wasm_stream_arena_len", "_yeptris_wasm_stream_close",
+                    "_yeptris_wasm_frame_open", "_yeptris_wasm_frame_next",
+                    "_yeptris_wasm_frame_live", "_yeptris_wasm_frame_index",
+                    "_yeptris_wasm_frame_cursor", "_yeptris_wasm_frame_buffer",
+                    "_yeptris_wasm_frame_buffer_len", "_yeptris_wasm_frame_close"]) {
+    assert.equal(typeof m[fn], "function", `${fn} must be exported`);
+  }
+});
+
+test("streams: a pull-driven ReadableStream walks a chain of documents",
+  { skip: STREAM_SKIP }, async () => {
+    const { eachDocument } = await import("../src/index.js");
+    // the WHATWG stream machinery prefetches (its queue high-water
+    // mark), so this pins the pull-driven door's correctness — the
+    // per-chunk seal is the recorder feed's own contract (the fuzz
+    // above proves the docs match at every split)
+    const docs = ["--- one\n", "--- two\n", "--- three\n"];
+    const chunks = docs.map((d) => streamEnc.encode(d));
+    let next = 0;
+    const rs = new ReadableStream({
+      pull(c) {
+        if (next < chunks.length) c.enqueue(chunks[next++]);
+        else c.close();
+      },
+    });
+    const got = await collectAll(eachDocument(rs));
+    assert.deepEqual(docsOf(got), ["one", "two", "three"]);
+  });
+
 // ---- the plan face (plan.h; the compiled columnar walk) ------------------
 //
 // The rs face (yeptris-rs 0.6.78, src/lib.rs `pub mod plan`) is the

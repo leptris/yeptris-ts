@@ -1375,6 +1375,312 @@ void yeptris_wasm_each_close(void) {
     g_it_index = 0;
 }
 
+/* ---- the streaming faces (events.h's chunked recorder + the framer) ------
+ *
+ * The Web Streams / async-iterator door (yeptris-ts#101): no face
+ * buffers the whole stream. One slot carries a stream's two engine
+ * handles, so interleaved walks cannot clobber each other (the
+ * singleton each/events slots keep their shipped contracts):
+ *
+ *   the RECORDER (events.h) is the SEALING ORACLE. Every chunk feeds
+ *   it once (yeptris_recorder_feed; final only at end of stream); the
+ *   engine's resumable stepping parses each document the moment its
+ *   boundary arrives and records its events, so a feed's DOCUMENT_END
+ *   count says exactly how many documents are COMPLETE in the host's
+ *   window and safe to yield. The framer alone cannot tell a complete
+ *   trailing document from a partial one (at its EOF every parse
+ *   finishes). The records are also the events iterator's source:
+ *   the same bulk drain the one-shot events() face reads, per chunk,
+ *   decoded in the host (the shim carries the raw records only).
+ *
+ *   the FRAMER (parse.h's stream iterator) is the DOCUMENT DOOR: per
+ *   batch the host copies its unconsumed window in (frame_open takes
+ *   ownership of the host's malloc'd span — the tape owned-twin law)
+ *   and steps the iterator once per document the recorder sealed.
+ *   Each step answers the document's JSON through yw_json (load's
+ *   serialize door) plus the slice cursor; a failed step answers the
+ *   failed frame's own line/col - the tolerant eachDocument(string)
+ *   law. The host then advances its window past the slice: the
+ *   active-buffer span is read from the ITERATOR's buffer
+ *   (yeptris_stream_iter_buffer), so a NEL/LS/PS normalization copy
+ *   never misaligns the window.
+ *
+ * Lifecycle: stream_open (a slot, a recorder), stream_feed per chunk,
+ * frame_open/frame_next/frame_close per sealed batch, stream_close
+ * always (the host's generator finally owns it). The framer's window
+ * copy frees at frame_close and at the next frame_open; everything a
+ * slot holds frees at stream_close. */
+
+#define YW_STREAM_SLOTS 8
+
+typedef struct {
+    YeptrisRecorder rec;
+    yeptris_stream_iter *it;
+    char *itbuf; /* the framer's window copy (owned from the host) */
+    size_t itbuf_len;
+    YeptrisParseOptions opts; /* borrowed by the iterator */
+    size_t rec_n;             /* the last feed's record count */
+    size_t rec_arena_len;
+    int rec_sealed; /* DOCUMENT_END records in the last feed's drain */
+    int frame_live; /* 1: the last frame_next() published a document JSON */
+    int frame_index;
+    size_t frame_cursor; /* the last successful step's cursor in the framer's active buffer */
+} yw_stream;
+
+static yw_stream g_st[YW_STREAM_SLOTS];
+
+static int st_valid(int h) { return h >= 0 && h < YW_STREAM_SLOTS && g_st[h].rec != NULL; }
+
+/* Opens a stream slot: answers the handle (0..YW_STREAM_SLOTS-1) or
+ * -1 with last_error set (the table is full, or the recorder could
+ * not allocate). schema_kind rides the recorder's resolver family
+ * (events.h's new_ex: 0 core, 1 compat11, 2 json). */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_stream_open(int schema_kind) {
+    int h = -1;
+    for (int i = 0; i < YW_STREAM_SLOTS; i++) {
+        if (g_st[i].rec == NULL) {
+            h = i;
+            break;
+        }
+    }
+    if (h < 0) {
+        capture_plain("too many live streams (8 slots)");
+        return -1;
+    }
+    YeptrisSchema schema = YEPTRIS_SCHEMA_12_CORE;
+    if (schema_kind == (int)YEPTRIS_SCHEMA_12_JSON) {
+        schema = YEPTRIS_SCHEMA_12_JSON;
+    } else if (schema_kind == (int)YEPTRIS_SCHEMA_11_COMPAT) {
+        schema = YEPTRIS_SCHEMA_11_COMPAT;
+    }
+    YeptrisRecorder rec = yeptris_recorder_new_ex(schema);
+    if (rec == NULL) {
+        capture_plain("stream recorder allocation failed");
+        return -1;
+    }
+    memset(&g_st[h], 0, sizeof g_st[h]);
+    g_st[h].rec = rec;
+    return h;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_stream_feed(int h, const char *data, size_t len, int final) {
+    if (!st_valid(h)) {
+        capture_plain("the stream is closed");
+        return YEPTRIS_ERROR_ARG;
+    }
+    yw_stream *s = &g_st[h];
+    YeptrisStatus st = yeptris_recorder_feed(s->rec, data, len, final);
+    size_t alen = 0;
+    size_t count = 0;
+    const YeptrisEventRecord *recs = yeptris_recorder_records(s->rec, &count);
+    yeptris_recorder_arena(s->rec, &alen);
+    s->rec_n = recs != NULL ? count : 0;
+    s->rec_arena_len = alen;
+    int sealed = 0;
+    for (size_t i = 0; recs != NULL && i < count; i++) {
+        if (recs[i].type == YEPTRIS_EV_DOCUMENT_END) {
+            sealed++;
+        }
+    }
+    s->rec_sealed = sealed;
+    if (st != YEPTRIS_OK) {
+        uint32_t line = 0;
+        uint32_t col = 0;
+        yeptris_recorder_status(s->rec, &line, &col);
+        snprintf(last_error, sizeof last_error, "parse failed");
+        last_error_line = (int)line;
+        last_error_column = (int)col;
+        return (int)st;
+    }
+    return YEPTRIS_OK;
+}
+
+/* How many documents the LAST feed sealed (its drain's DOCUMENT_END
+ * count); the host accumulates the batches across feeds. */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_stream_sealed(int h) { return st_valid(h) ? g_st[h].rec_sealed : 0; }
+
+/* The LAST feed's record array / arena (the eachEvent drain). */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_stream_count(int h) { return st_valid(h) ? (int)g_st[h].rec_n : 0; }
+
+EMSCRIPTEN_KEEPALIVE
+const YeptrisEventRecord *yeptris_wasm_stream_records(int h) {
+    return st_valid(h) ? yeptris_recorder_records(g_st[h].rec, NULL) : NULL;
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char *yeptris_wasm_stream_arena(int h) {
+    return st_valid(h) ? yeptris_recorder_arena(g_st[h].rec, NULL) : NULL;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_stream_arena_len(int h) { return st_valid(h) ? (int)g_st[h].rec_arena_len : 0; }
+
+/* Closes the framer half (the per-batch window copy + iterator). */
+EMSCRIPTEN_KEEPALIVE
+void yeptris_wasm_frame_close(int h) {
+    if (h < 0 || h >= YW_STREAM_SLOTS) {
+        return;
+    }
+    yw_stream *s = &g_st[h];
+    if (s->it != NULL) {
+        yeptris_stream_iter_free(s->it);
+        s->it = NULL;
+    }
+    free(s->itbuf);
+    s->itbuf = NULL;
+    s->itbuf_len = 0;
+    s->frame_live = 0;
+    s->frame_index = 0;
+    s->frame_cursor = 0;
+}
+
+/* Opens the framer over the host's window: `data` is a heap span the
+ * host owns and HANDS OVER (allocated with this module's malloc, freed
+ * here on every path — the tape owned-twin law). schema_kind < 0
+ * rides the engine defaults (NULL opts, the v1 each walk's contract);
+ * otherwise the parse-options door fills (schema, max_depth) exactly
+ * like each_open_ex. */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_frame_open(int h, char *data, size_t len, int schema_kind, int max_depth) {
+    if (!st_valid(h)) {
+        free(data);
+        capture_plain("the stream is closed");
+        return YEPTRIS_ERROR_ARG;
+    }
+    yw_stream *s = &g_st[h];
+    yeptris_wasm_frame_close(h); /* defensive: an undrained batch */
+    if (data == NULL) {
+        capture_plain("stream framer allocation failed");
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    s->itbuf = data;
+    s->itbuf_len = len;
+    if (schema_kind < 0) {
+        s->it = yeptris_stream_iter_new(data, len, NULL);
+    } else {
+        memset(&s->opts, 0, sizeof s->opts);
+        s->opts.schema = (YeptrisSchema)schema_kind;
+        s->opts.max_depth = max_depth;
+        s->it = yeptris_stream_iter_new(data, len, &s->opts);
+    }
+    if (s->it == NULL) {
+        free(s->itbuf);
+        s->itbuf = NULL;
+        s->itbuf_len = 0;
+        capture_plain("stream framer allocation failed");
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    return YEPTRIS_OK;
+}
+
+/* One framer step — each_next's twin over the stream slot: the
+ * document's JSON rides g_out (frame_live() = 1 + frame_cursor()
+ * advanced), a failed frame answers its own line/col, OK with
+ * frame_live() = 0 is the window's end. */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_frame_next(int h) {
+    if (!st_valid(h) || g_st[h].it == NULL) {
+        capture_plain("the frame walk is closed");
+        return YEPTRIS_ERROR_ARG;
+    }
+    yw_stream *s = &g_st[h];
+    s->frame_live = 0;
+    s->frame_cursor = 0;
+    YeptrisDocument doc = NULL;
+    size_t index = 0;
+    YeptrisStatus st = yeptris_stream_iter_next(s->it, &doc, &index);
+    s->frame_index = (int)index;
+    if (st == YEPTRIS_OK && doc == NULL) {
+        return YEPTRIS_OK; /* the window holds no (more) documents */
+    }
+    if (st == YEPTRIS_OK) {
+        size_t off = 0;
+        size_t len = 0;
+        size_t out_len = 0;
+        char *out = yw_json(doc, &out_len);
+        yeptris_document_free(doc);
+        if (out == NULL) {
+            capture_plain("serialization failed");
+            return YEPTRIS_ERROR_MEMORY;
+        }
+        if (yeptris_stream_iter_slice(s->it, &off, &len) == YEPTRIS_OK) {
+            s->frame_cursor = off + len;
+        }
+        publish_out(out, out_len);
+        s->frame_live = 1;
+        return YEPTRIS_OK;
+    }
+    capture_error();
+    uint32_t line = 0;
+    uint32_t col = 0;
+    yeptris_stream_iter_status(s->it, &line, &col);
+    last_error_line = (int)line;
+    last_error_column = (int)col;
+    return (int)st;
+}
+
+/* 1 when the last frame_next() published a document JSON into g_out. */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_frame_live(int h) { return st_valid(h) ? g_st[h].frame_live : 0; }
+
+/* The last step's window-relative document index (the framer's own
+ * count; the host keeps the stream-global one). */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_frame_index(int h) { return st_valid(h) ? g_st[h].frame_index : 0; }
+
+/* The last successful step's cursor in the framer's ACTIVE buffer
+ * (slice end — what the host's window advances past). */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_frame_cursor(int h) { return st_valid(h) ? (int)g_st[h].frame_cursor : 0; }
+
+/* The framer's active buffer (the window as the iterator sees it: the
+ * host's bytes, or the normalized copy after NEL/LS/PS folding) and
+ * its length — the host copies the unconsumed tail out of HERE so a
+ * normalization never misaligns its window. NULL when no framer is
+ * open. */
+EMSCRIPTEN_KEEPALIVE
+const char *yeptris_wasm_frame_buffer(int h) {
+    if (!st_valid(h) || g_st[h].it == NULL) {
+        return NULL;
+    }
+    const char *buf = NULL;
+    size_t len = 0;
+    if (yeptris_stream_iter_buffer(g_st[h].it, &buf, &len) != YEPTRIS_OK) {
+        return NULL;
+    }
+    return buf;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_frame_buffer_len(int h) {
+    if (!st_valid(h) || g_st[h].it == NULL) {
+        return 0;
+    }
+    const char *buf = NULL;
+    size_t len = 0;
+    if (yeptris_stream_iter_buffer(g_st[h].it, &buf, &len) != YEPTRIS_OK) {
+        return 0;
+    }
+    return (int)len;
+}
+
+/* Closes the whole slot: framer, recorder, every span. */
+EMSCRIPTEN_KEEPALIVE
+void yeptris_wasm_stream_close(int h) {
+    if (h < 0 || h >= YW_STREAM_SLOTS) {
+        return;
+    }
+    yeptris_wasm_frame_close(h);
+    if (g_st[h].rec != NULL) {
+        yeptris_recorder_free(g_st[h].rec);
+    }
+    memset(&g_st[h], 0, sizeof g_st[h]);
+}
+
 /* ---- validation (validate.h) -------------------------------------------
  *
  * The engine ships three validation doors — the SCHEMA-FAMILY walk
