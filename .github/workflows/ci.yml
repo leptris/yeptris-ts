@@ -16,14 +16,11 @@ permissions:
 env:
   # The engine source the wasm is built from. PINNED (the pin law: a
   # moving ref: main would silently pick up engine breakage mid-wave).
-  # Pinned to an engine main SHA here, not a release tag, on purpose:
-  # the validate face's stream attribution (#885 items 4+5 — a
-  # multi-document stream's diagnostic paths carry the document index,
-  # "/1/a" is a of document 1) is committed on engine main but not yet
-  # in a release tag; the v0.6.59 tag builds this package fine except
-  # for that piece. Re-point at the next release tag when the engine
-  # train cuts.
-  ENGINE_REF: da1171eddf0730adc7cb5d8f9451b7c80bb80056
+  # The v0.6.120 tag — the same pin publish.yml rides (one engine per
+  # wave). The streaming faces (#101) need its slice/buffer accessors
+  # (yeptris_stream_iter_slice/_buffer): the v0.6.60 pin this lane
+  # rode predates them, so the shim's window advance cannot link there.
+  ENGINE_REF: 6397d6e76e0dc13d6146d0651e6b629f010935a1 # the v0.6.120 tag
 
 jobs:
   test:
