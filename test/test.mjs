@@ -2716,3 +2716,426 @@ test("cbor: the wasm bundle budget holds", async () => {
   const size = readFileSync(new URL("../dist/yeptris.wasm", import.meta.url)).length;
   assert.ok(size < 1024 * 1024, `wasm bundle ${size} bytes exceeds the 1 MiB budget`);
 });
+
+// ---- the strict-JSON DOM door (parseJson / serializeJson; #103) --------
+//
+// The engine's STRICT route — yeptris_parse_json (the RFC 8259 gate AND
+// the DOM door) plus the JSON writer — the wasm twin of ruby
+// Yeptris::JSON.load/dump, py yeptris.json.loads/dumps and rs
+// yeptris::json::parse/serialize. load()'s strict-JSON text rides V8's
+// JSON.parse instead (#86); this door is the engine lane the other
+// runtimes price. Values are pinned from live engine probes on v0.6.120
+// (the validate pins' discipline): the strict reader's depth cap, the
+// json gem's float spellings and the byte-offset -> line/column mapping
+// are engine facts, not wishes.
+
+const JSON_OK = await (async () => {
+  const { wasmModule } = await import("../src/index.js");
+  try {
+    const m = await wasmModule();
+    return typeof m._yeptris_wasm_json_load === "function" &&
+      typeof m._yeptris_wasm_json_dump === "function";
+  } catch {
+    return false; // no buildable dist: every other test fails already
+  }
+})();
+const JSON_SKIP = !JSON_OK &&
+  "the loaded wasm predates the strict-JSON faces (capability probe — rebuild with build.sh)";
+
+const jsonEnc = new TextEncoder();
+
+/** The error-shape assertion every strict refusal must satisfy:
+ * YamlError, a 1-based line/column on the object AND in the message. */
+function isStrictError(e) {
+  assert.equal(e.name, "YamlError", `wanted YamlError, got ${e.name}: ${e}`);
+  assert.ok(Number.isInteger(e.line) && e.line >= 1, `line ${e.line}: ${e}`);
+  assert.ok(Number.isInteger(e.column) && e.column >= 1, `column ${e.column}: ${e}`);
+  assert.match(e.message, /\(line \d+, column \d+\)$/, e.message);
+  return true;
+}
+
+test("json door: parseJson answers what JSON.parse answers (value parity)", { skip: JSON_SKIP },
+  async () => {
+    const { parseJson, load } = await import("../src/index.js");
+    const texts = [
+      '{"a":1,"b":[1,2,{"c":null}],"d":true,"e":false,"f":"x"}',
+      '{"esc":"\\n\\t\\"\\\\/\\u00e9\\ud83d\\ude00","nul":"a\\u0000b","del":"\\u007f"}',
+      "42", "-42", "0", "3.5", "1e3", "2E-2", '"x"', "true", "false", "null", "[]", "{}",
+      "[[],[[]],{\"a\":[]},{\"a\":{\"b\":{}}}]",
+      ' \n{"a": 1,\t"b" : [ 1 , 2 ]}\r\n', // padding everywhere, trailing whitespace
+      '{"a":1,"a":2}', // duplicate keys: the LAST wins (V8's law)
+      '{"__proto__":{"x":1},"1":2,"b":3}', // V8's own key order and prototype
+      '{"1":1,"2":2,"3":3,"10":10,"01":1}', // integer-like keys sort first
+      "12345678901234567890", "9007199254740993", "-0", "1e23",
+    ];
+    for (const text of texts) {
+      const mine = await parseJson(text);
+      const theirs = JSON.parse(text);
+      assert.deepEqual(mine, theirs, text);
+      // V8's own key order — integer-like keys first — when there is one
+      if (theirs !== null && typeof theirs === "object") {
+        assert.deepEqual(Object.keys(mine), Object.keys(theirs), `key order: ${text}`);
+      }
+      assert.deepEqual(await load(text), theirs, `vs load(): ${text}`);
+    }
+    const proto = await parseJson('{"__proto__":{"x":1}}');
+    assert.equal(Object.getPrototypeOf(proto), Object.prototype);
+    assert.ok(Object.prototype.hasOwnProperty.call(proto, "__proto__"));
+    // -0 keeps its sign; an integer past int64 keeps its digits (the
+    // INT record rides raw), so JSON.parse's own double answers
+    assert.ok(Object.is(await parseJson("-0"), -0));
+    assert.equal(await parseJson("1e3"), 1000);
+    assert.equal(await parseJson("12345678901234567890"), JSON.parse("12345678901234567890"));
+    assert.equal(await parseJson("9007199254740993"), JSON.parse("9007199254740993"));
+    assert.equal(await parseJson("1e23"), 1e23); // the grisu2 spelling still re-parses
+    // the one engine wire JSON.parse refuses: a NON-FINITE number. RFC
+    // 8259 puts no range on a number, the strict gate admits 1e400, and
+    // the door answers Infinity exactly as JSON.parse does — while the
+    // STRING "inf" stays a value
+    const inf = await parseJson('{"a":1e400,"b":-1e400,"c":[1e400],"d":"inf","e":"-inf"}');
+    assert.equal(inf.a, Infinity);
+    assert.equal(inf.b, -Infinity);
+    assert.equal(inf.c[0], Infinity);
+    assert.equal(inf.d, "inf");
+    assert.equal(inf.e, "-inf");
+    assert.equal(JSON.parse('{"a":1e400}').a, Infinity);
+    // a large document: the same tree, node for node
+    const big = JSON.stringify(Array.from({ length: 3000 }, (_, i) => ({
+      id: i, name: `n${i}`, tags: [i, "t", null], ok: i % 2 === 0, score: i / 7 })));
+    assert.deepEqual(await parseJson(big), JSON.parse(big));
+  });
+
+test("json door: the strict-rejection matrix refuses with line/column", { skip: JSON_SKIP },
+  async () => {
+    const { parseJson } = await import("../src/index.js");
+    // every row is text the YAML door ACCEPTS (JSON is a subset of YAML,
+    // and YAML is lenient: a comment, a trailing comma, single quotes,
+    // unquoted keys ... all parse there) — the strict gate is what
+    // refuses it here
+    const bad = [
+      "// a comment\n{\"a\":1}", "/* c */1", "{/* c */\"a\":1}", "{\"a\":1 /* c */}",
+      "[1,2,]", "{\"a\":1,}", "[1, 2,]", // trailing commas
+      "{'a':1}", "'single'", // single quotes
+      "{a:1}", "{a: 1}", // unquoted keys
+      "NaN", "Infinity", "-Infinity", "{\"a\":NaN}", ".nan", // non-numbers
+      "01", "-01", "+1", "0x10", "0o7", ".5", "1.", "1e", "1e+", "-", "1_000", // number grammar
+      "tru", "nul", "fals", "undefined", "~", "True", "NULL", // literal spellings
+      "\"raw\ttab\"", "\"raw\nbreak\"", "\"\\x41\"", "\"\\u12\"", // string grammar
+      "\"\\ud800\"", "[\"\\udfff\\ud800\"]", // lone surrogate escapes (an engine law: JSON.parse takes them)
+      "{} {}", "{} 1", "{} # c", "{\"a\":1}}", "[1] [2]", // a second value / trailing garbage
+      "---\n{}", "---\na: 1\n...\n", "a: 1", "- 1", "k: v\n", // YAML, not JSON
+      "﻿{}", "﻿1", // a BOM (JSON.parse refuses it too)
+      "", "   ", "\n\n", // no document at all
+      "[", "{", "{\"a\"", "{\"a\":}", "[1,,2]", "[,1]", "{,}", "{\"a\":1, \"b\"}", // truncation
+    ];
+    for (const text of bad) {
+      await assert.rejects(() => parseJson(text), isStrictError, JSON.stringify(text));
+    }
+    // ... and JSON.parse refuses every row but the lone-surrogate ones
+    for (const text of bad) {
+      if (text.includes("\\ud")) continue;
+      assert.throws(() => JSON.parse(text), SyntaxError, JSON.stringify(text));
+    }
+    // the module answers cleanly after every refusal (no poisoned state)
+    assert.deepEqual(await parseJson('{"ok":true}'), { ok: true });
+  });
+
+test("json door: the error position is the violating byte's line/column", { skip: JSON_SKIP },
+  async () => {
+    const { parseJson } = await import("../src/index.js");
+    // the gate reports a BYTE OFFSET ("not strict JSON at byte N"); the
+    // shim maps it to the 1-based line and BYTE column the YAML door
+    // reports, and the message keeps the offset
+    await assert.rejects(() => parseJson("{\n  \"a\": 1,\n  \"b\": [1, 2,],\n}"), (e) =>
+      isStrictError(e) && e.line === 3 && e.column === 14 &&
+      /not strict JSON at byte 25/.test(e.message));
+    await assert.rejects(() => parseJson("{\n  \"a\": 1 // c\n}"), (e) =>
+      e.line === 2 && e.column === 10 && /at byte 11/.test(e.message));
+    await assert.rejects(() => parseJson("{} {}"), (e) =>
+      e.line === 1 && e.column === 4 && /at byte 3/.test(e.message));
+    await assert.rejects(() => parseJson("{\n\t\"a\": 1,\n}"), (e) =>
+      e.line === 3 && e.column === 1 && /at byte 11/.test(e.message));
+    // a multi-byte character before the violation: columns count BYTES
+    const text = "{\"k\":\"é\\u00e9\"} x";
+    const at = jsonEnc.encode(text).indexOf(0x78); // the trailing 'x'
+    await assert.rejects(() => parseJson(text), (e) =>
+      e.line === 1 && e.column === at + 1 && e.message.includes(`at byte ${at}`));
+    // ill-formed UTF-8 rides the same channel ("ill-formed UTF-8 at byte N")
+    await assert.rejects(() => parseJson(new Uint8Array([0x22, 0xff, 0x22])), (e) =>
+      isStrictError(e) && e.line === 1 && e.column === 2 &&
+      /ill-formed UTF-8 at byte 1/.test(e.message));
+    await assert.rejects(
+      () => parseJson(new Uint8Array([0x7b, 0x22, 0x61, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d])),
+      (e) => isStrictError(e) && e.line === 1 && e.column === 7);
+    // a line break before the ill-formed run: the line count follows the bytes
+    await assert.rejects(
+      () => parseJson(new Uint8Array([0x5b, 0x0a, 0x20, 0x22, 0xc3, 0x28, 0x22, 0x5d])),
+      (e) => isStrictError(e) && e.line === 2 && e.column === 4);
+  });
+
+test("json door: the strict reader's depth cap refuses, never overflows", { skip: JSON_SKIP },
+  async () => {
+    const { parseJson, load } = await import("../src/index.js");
+    // scan/json.c caps nesting at 256 — below the engine's DOM cap (1000)
+    // and the wasm stack; past it the door refuses with the position.
+    // (load() answers the tree there through V8 — a documented law of
+    // this lane, the one place the two doors' verdicts differ.)
+    let v = await parseJson("[".repeat(256) + "1" + "]".repeat(256));
+    let depth = 0;
+    while (Array.isArray(v)) {
+      depth++;
+      v = v[0];
+    }
+    assert.equal(depth, 256);
+    assert.equal(v, 1);
+    for (const n of [257, 300, 1500]) {
+      await assert.rejects(() => parseJson("[".repeat(n) + "1" + "]".repeat(n)),
+        (e) => isStrictError(e) && /not strict JSON/.test(e.message), `depth ${n}`);
+    }
+    await assert.rejects(
+      () => parseJson('{"a":'.repeat(300) + "1" + "}".repeat(300)), isStrictError);
+    // and the module answers afterwards — the cap is a verdict, not a trap
+    assert.deepEqual(await parseJson('{"ok":[1]}'), { ok: [1] });
+    assert.deepEqual(await load("[".repeat(300) + "1" + "]".repeat(300)),
+      JSON.parse("[".repeat(300) + "1" + "]".repeat(300)));
+  });
+
+test("json door: bytes input answers the string door (Uint8Array, Buffer, ArrayBuffer, DataView)",
+  { skip: JSON_SKIP }, async () => {
+    const { parseJson } = await import("../src/index.js");
+    const text = '{"k":"v","a":[1,2.5,true,null],"u":"é😀"}';
+    const bytes = jsonEnc.encode(text);
+    const expected = await parseJson(text);
+    assert.deepEqual(expected, JSON.parse(text));
+    assert.deepEqual(await parseJson(bytes), expected);
+    assert.deepEqual(await parseJson(Buffer.from(text)), expected); // a Buffer IS a Uint8Array
+    const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    assert.deepEqual(await parseJson(ab), expected);
+    assert.deepEqual(await parseJson(new DataView(ab)), expected);
+    // an offset subarray view: only ITS bytes cross
+    const padded = new Uint8Array(bytes.length + 4);
+    padded.set(bytes, 2);
+    assert.deepEqual(await parseJson(padded.subarray(2, 2 + bytes.length)), expected);
+    // raw bytes cross without a TextEncoder pass ("€" = e2 82 ac)
+    assert.deepEqual(await parseJson(new Uint8Array([0x22, 0xe2, 0x82, 0xac, 0x22])), "€");
+    // a non-bytes, non-string input is refused with the candidates named
+    await assert.rejects(() => parseJson(42), TypeError);
+    await assert.rejects(() => parseJson(null), TypeError);
+    await assert.rejects(() => parseJson({}), TypeError);
+    await assert.rejects(() => parseJson([1, 2]), TypeError);
+    await assert.rejects(() => parseJson(new Uint8Array(0)), isStrictError); // no document
+  });
+
+test("json door: serializeJson is byte-equal to JSON.stringify where V8's spellings apply",
+  { skip: JSON_SKIP }, async () => {
+    const { serializeJson } = await import("../src/index.js");
+    const values = [
+      { a: 1, b: "x", c: [1, 2.5, -3, true, false, null], d: { e: "" }, f: [], g: "é😀",
+        h: "a/b\"\\\n\t" },
+      [], {}, [1, [2, [3]]], "plain", "", 0, -0, 7, 2.5, 0.1 + 0.2, 1e21, 1e15, true, false, null,
+      { "1": 1, b: 2, a: 3 }, // insertion order kept — no sorting
+      JSON.parse('{"__proto__":{"x":1}}'),
+      { nested: { deep: { deeper: [{ x: [1, { y: null }] }] } } },
+    ];
+    for (const v of values) {
+      assert.equal(await serializeJson(v), JSON.stringify(v), JSON.stringify(v));
+    }
+    // V8's own wire laws ride along: -0 is "0", a string VALUE is a JSON
+    // string (dump()'s "text is JSON" law does not ride this door)
+    assert.equal(await serializeJson(-0), "0");
+    assert.equal(await serializeJson('{"a":1}'), '"{\\"a\\":1}"');
+    assert.equal(await serializeJson("42"), '"42"');
+  });
+
+test("json door: floats spell the json gem's shape (json.h's ONE printer) and round-trip",
+  { skip: JSON_SKIP }, async () => {
+    const { serializeJson, parseJson } = await import("../src/index.js");
+    // not V8's spellings: plain notation spans [1e-9, 1e15) and grisu2
+    // digits are not always shortest (1e23). An integral double never
+    // reaches the FLOAT arm — JSON.stringify draws it as an INT token
+    // and the INT record keeps its digits.
+    const pins = [
+      [1e-7, "0.0000001"], [1e-9, "0.000000001"], [2.5e-8, "0.000000025"],
+      [1e-10, "1e-10"], [5e-324, "5e-324"], [1e21, "1e+21"], [1e308, "1e+308"],
+      [1e23, "9.999999999999999e+22"], [0.1 + 0.2, "0.30000000000000004"],
+      [1.5, "1.5"], [123456.789, "123456.789"], [1e15, "1000000000000000"],
+      [-1.5e-7, "-0.00000015"], [1 / 3, "0.3333333333333333"],
+    ];
+    for (const [v, want] of pins) {
+      assert.equal(await serializeJson({ v }), `{"v":${want}}`, String(v));
+      // the digits round-trip exactly — the contract of a serializer
+      assert.equal(await parseJson(await serializeJson(v)), v, `round trip ${v}`);
+    }
+    assert.equal(await serializeJson(await parseJson("1e3")), "1000"); // 1e3 IS 1000
+    // where V8's spelling differs, the engine answers the other
+    // runtimes' bytes: the json gem's, byte for byte
+    assert.notEqual(await serializeJson(1e-7), JSON.stringify(1e-7));
+    assert.equal(await serializeJson(1e-7), "0.0000001"); // JSON.generate's own
+    for (const v of [1e-7, 1e23, 5e-324, 0.1 + 0.2, 1 / 3, 1e308, 2.5e-8]) {
+      const text = await serializeJson({ v });
+      assert.equal((await parseJson(text)).v, v, text);
+    }
+  });
+
+test("json door: pretty answers JSON.pretty_generate's shape = JSON.stringify(v, null, indent)",
+  { skip: JSON_SKIP }, async () => {
+    const { serializeJson } = await import("../src/index.js");
+    const v = { a: 1, b: [1, { c: "x", d: [] }], e: {}, f: "multi\nline", g: 2.5, h: null,
+      i: [{}, []], j: [[[[1]]]] };
+    assert.equal(await serializeJson(v, { pretty: true }), JSON.stringify(v, null, 2));
+    assert.equal(await serializeJson(v, { pretty: true, indent: 4 }), JSON.stringify(v, null, 4));
+    assert.equal(await serializeJson(v, { pretty: true, indent: "\t" }), JSON.stringify(v, null, "\t"));
+    // JSON.stringify's two quirks this door does NOT copy: an empty (or
+    // numeric-zero) gap means COMPACT there, where pretty + "" keeps
+    // the line breaks and writes no indentation (JSON.pretty_generate's
+    // indent: ""); and its gap is capped at 10 code units, where the
+    // engine writes the unit verbatim at every depth
+    const unindented = JSON.stringify(v, null, 2).replace(/^(?:  )+/gm, "");
+    assert.equal(await serializeJson(v, { pretty: true, indent: "" }), unindented);
+    assert.equal(await serializeJson(v, { pretty: true, indent: 0 }), unindented);
+    assert.equal(JSON.stringify(v, null, 12), JSON.stringify(v, null, 10)); // the cap
+    assert.equal(await serializeJson(v, { pretty: true, indent: 12 }),
+      JSON.stringify(v, null, 2).replace(/^(?:  )+/gm, (m) => " ".repeat(12 * (m.length / 2))));
+    assert.equal(await serializeJson(v, { pretty: false }), JSON.stringify(v)); // the default
+    await assert.rejects(() => serializeJson(v, { pretty: false, indent: 2 }), /indent needs pretty/);
+    // scalar roots ride bare; empty collections stay inline; no trailing newline
+    assert.equal(await serializeJson("x", { pretty: true }), '"x"');
+    assert.equal(await serializeJson(3, { pretty: true }), "3");
+    assert.equal(await serializeJson([], { pretty: true }), "[]");
+    assert.equal(await serializeJson({}, { pretty: true }), "{}");
+    // a float keeps the engine's spelling in pretty too
+    assert.equal(await serializeJson({ a: 1e-7 }, { pretty: true }), '{\n  "a": 0.0000001\n}');
+  });
+
+test("json door: the options door is strict; V8 draws the wire", { skip: JSON_SKIP },
+  async () => {
+    const { serializeJson } = await import("../src/index.js");
+    await assert.rejects(() => serializeJson({}, { flow: true }), TypeError);
+    await assert.rejects(() => serializeJson({}, { canonical: true }), TypeError);
+    await assert.rejects(() => serializeJson({}, { indent: 2 }), /indent needs pretty: true/);
+    await assert.rejects(() => serializeJson({}, { indent: "  " }), /indent needs pretty/);
+    await assert.rejects(() => serializeJson({}, { pretty: 1 }), TypeError);
+    await assert.rejects(() => serializeJson({}, { pretty: true, indent: -1 }), TypeError);
+    await assert.rejects(() => serializeJson({}, { pretty: true, indent: 2.5 }), TypeError);
+    await assert.rejects(() => serializeJson({}, { pretty: true, indent: null }), TypeError);
+    await assert.rejects(() => serializeJson({}, { pretty: true, indent: {} }), TypeError);
+    await assert.rejects(() => serializeJson({}, "pretty"), TypeError);
+    // null / undefined options are the defaults
+    assert.equal(await serializeJson({ a: 1 }, null), '{"a":1}');
+    assert.equal(await serializeJson({ a: 1 }, undefined), '{"a":1}');
+    // V8's wire: toJSON, undefined, functions and symbols drop out
+    assert.equal(await serializeJson({ u: undefined, f: () => 1, s: Symbol("s") }), "{}");
+    assert.equal(await serializeJson([undefined, () => 1, Symbol("s")]), "[null,null,null]");
+    assert.equal(await serializeJson({ n: NaN, i: Infinity, ni: -Infinity }),
+      '{"n":null,"i":null,"ni":null}');
+    assert.equal(await serializeJson({ d: new Date(0) }), '{"d":"1970-01-01T00:00:00.000Z"}');
+    assert.equal(await serializeJson({ v: 1, toJSON() { return { w: 2 }; } }), '{"w":2}');
+    assert.equal(await serializeJson(new Number(3)), "3"); // boxed primitives stringify
+    // ... and V8's refusals stay V8's (TypeError, not YamlError)
+    await assert.rejects(() => serializeJson(undefined), TypeError);
+    await assert.rejects(() => serializeJson(() => 1), TypeError);
+    await assert.rejects(() => serializeJson(Symbol("s")), TypeError);
+    await assert.rejects(() => serializeJson(1n), TypeError);
+    await assert.rejects(() => serializeJson({ a: 1n }), TypeError);
+    const cyc = {};
+    cyc.self = cyc;
+    await assert.rejects(() => serializeJson(cyc), TypeError);
+    // the one JSON.stringify output the strict gate refuses: a lone
+    // surrogate (malformed JS text has no UTF-8 spelling — the YAML
+    // door would encode U+FFFD, this door refuses loudly)
+    await assert.rejects(() => serializeJson("a\ud800b"), isStrictError);
+    await assert.rejects(() => serializeJson(["\udfff"]), isStrictError);
+    // a well-formed pair rides
+    assert.equal(await serializeJson("😀"), JSON.stringify("😀"));
+  });
+
+test("json door: round trip — parseJson(serializeJson(v)) is JSON.parse(JSON.stringify(v))",
+  { skip: JSON_SKIP }, async () => {
+    const { parseJson, serializeJson } = await import("../src/index.js");
+    const corpus = [
+      { a: 1, b: "x", c: [1, 2.5, true, null], d: { e: { f: [] } } },
+      [1, [2, [3, [4]]]], { k: { k: { k: "v" } } }, "just a string", 42, 3.5, true, null,
+      { unicode: "é😀中文", escapes: "\"\\/\b\f\n\r\t", empty: "", nil: null },
+      Array.from({ length: 500 }, (_, i) => ({ id: i, even: i % 2 === 0, tags: ["a", "b"] })),
+      JSON.parse('{"a":1,"a":2}'),
+    ];
+    for (const v of corpus) {
+      const theirs = JSON.parse(JSON.stringify(v));
+      assert.deepEqual(await parseJson(await serializeJson(v)), theirs, JSON.stringify(v));
+      assert.deepEqual(await parseJson(await serializeJson(v, { pretty: true })), theirs);
+    }
+    // the YAML door's value is the same value
+    const { load, dump } = await import("../src/index.js");
+    const text = '{"name":"yeptris","langs":["c","rust"],"n":42}';
+    assert.deepEqual(await parseJson(text), await load(text));
+    assert.deepEqual(await parseJson(text), await load(await dump(JSON.parse(text))));
+  });
+
+test("json door: the Sync twins answer like the async forms after init", { skip: JSON_SKIP },
+  async () => {
+    const I = await import("../src/index.js");
+    await I.init();
+    assert.deepEqual(I.parseJsonSync('{"k":"v"}'), await I.parseJson('{"k":"v"}'));
+    assert.deepEqual(I.parseJsonSync(new Uint8Array(Buffer.from("[1,2]"))), [1, 2]);
+    assert.equal(I.serializeJsonSync({ k: "v" }), await I.serializeJson({ k: "v" }));
+    assert.equal(I.serializeJsonSync({ k: [1] }, { pretty: true }),
+      await I.serializeJson({ k: [1] }, { pretty: true }));
+    assert.throws(() => I.parseJsonSync("[1,]"), (e) => isStrictError(e));
+    assert.throws(() => I.serializeJsonSync({}, { flow: true }), TypeError);
+    // a FRESH module instance refuses the Sync posture by name
+    const fresh = await import("../src/index.js?json-uninitialized");
+    assert.throws(() => fresh.parseJsonSync("{}"), /await init\(\) first/);
+    assert.throws(() => fresh.serializeJsonSync({}), /await init\(\) first/);
+  });
+
+test("json door: the out buffer frees after every call (success and error)", { skip: JSON_SKIP },
+  async () => {
+    const { parseJson, serializeJson, wasmModule } = await import("../src/index.js");
+    const m = await wasmModule(); // THE instance every face shares
+    await parseJson('{"a":[1,2,3]}');
+    assert.equal(m._yeptris_wasm_out(), 0, "out not freed after parseJson");
+    await parseJson('{"a":1e400}');
+    assert.equal(m._yeptris_wasm_out(), 0, "out not freed after the Infinity repair");
+    await serializeJson({ a: [1, 2, 3] });
+    assert.equal(m._yeptris_wasm_out(), 0, "out not freed after serializeJson");
+    await serializeJson({ a: 1 }, { pretty: true, indent: "\t" });
+    assert.equal(m._yeptris_wasm_out(), 0, "out not freed after a pretty serializeJson");
+    await assert.rejects(() => parseJson("[1,]")); // an ERROR call
+    assert.equal(m._yeptris_wasm_out(), 0);
+    await assert.rejects(() => serializeJson("\ud800")); // an ERROR call
+    assert.equal(m._yeptris_wasm_out(), 0);
+    await assert.rejects(() => serializeJson(1n)); // V8's refusal: before any crossing
+    assert.equal(m._yeptris_wasm_out(), 0);
+  });
+
+test("json door: the module guard carries the exports; a stale dist is refused by name",
+  { skip: JSON_SKIP }, async () => {
+    const { parseJson, serializeJson, parseJsonSync, wasmModule } = await import("../src/index.js");
+    const m = await wasmModule();
+    for (const fn of ["_yeptris_wasm_json_load", "_yeptris_wasm_json_dump"]) {
+      assert.equal(typeof m[fn], "function", `${fn} must be exported`);
+    }
+    // the pre-door shim: the exports simply aren't there. Hide them and
+    // pin the probe: the door refuses loudly instead of pretending.
+    const realLoad = m._yeptris_wasm_json_load;
+    m._yeptris_wasm_json_load = undefined;
+    try {
+      await assert.rejects(() => parseJson("{}"), /strict-JSON faces \(stale artifact\)/);
+      await assert.rejects(() => serializeJson({}), /strict-JSON faces/);
+      assert.throws(() => parseJsonSync("{}"), /stale artifact/);
+    } finally {
+      m._yeptris_wasm_json_load = realLoad;
+    }
+    // the export is back: the door answers again
+    assert.deepEqual(await parseJson('{"back":true}'), { back: true });
+  });
+
+test("json door: the wasm bundle budget holds", async () => {
+  // the door adds two wrappers over exports the bundle already carried
+  // (yeptris_parse_json rode loadJSON's compaction gate; the JSON
+  // writer rode load()). Measured (homebrew emcc 6.0.4, engine v0.6.120):
+  // 397460 -> 400397 bytes (+0.7%). The 1 MiB line is the shared budget.
+  const { readFileSync } = await import("node:fs");
+  const size = readFileSync(new URL("../dist/yeptris.wasm", import.meta.url)).length;
+  assert.ok(size < 1024 * 1024, `wasm bundle ${size} bytes exceeds the 1 MiB budget`);
+});

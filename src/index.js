@@ -971,6 +971,175 @@ function loadJSONCore(mod, input) {
   }
 }
 
+// ---- the strict-JSON DOM door (yeptris-ts#103) -------------------------
+//
+// The wasm twin of ruby Yeptris::JSON.load / py yeptris.json.loads / rs
+// yeptris::json::parse — and of their dump / dumps / serialize pair.
+// load()'s strict-JSON text answers through V8's own JSON.parse (nothing
+// crossing the boundary builds values faster); THIS door is the engine's
+// strict route instead: yeptris_parse_json is the RFC 8259 gate
+// (scan/json.c's one truth — a comment, a trailing comma, single quotes,
+// NaN, a leading zero, a second document all refuse, with the violating
+// byte's line/column) and the DOM door (a lazy tape or a built tree)
+// the other runtimes price; the engine's JSON writer carries the tree
+// back and JSON.parse materializes it — load()'s own materialization
+// door. The YAML engine never runs on this lane. The generation side is
+// the py binding's dumps fast route: the value crosses as JSON.stringify's
+// text, the strict gate types it, and the engine's JSON writer answers
+// (the json.h float printer — the json gem's shape, never V8's).
+
+/** The capability probe (the cbor/stream precedent): the door rides NEW
+ * exports, so a dist built before it lacks them — refused loudly at
+ * call time, naming the way out. */
+function jsonProbe(mod, who) {
+  if (typeof mod._yeptris_wasm_json_load !== "function" ||
+      typeof mod._yeptris_wasm_json_dump !== "function") {
+    throw new Error(
+      `yeptris: ${who} needs a dist rebuilt with build.sh — the loaded ` +
+        "wasm predates the strict-JSON faces (stale artifact)");
+  }
+}
+
+/** The one wire JSON.parse refuses: a NON-FINITE number. RFC 8259 puts
+ * no range on a number, so the strict gate admits `1e400` and the engine
+ * holds inf — which its writer spells "inf"/"-inf" (json.h: the words no
+ * JSON grammar accepts). JSON.parse answers Infinity for that text, so
+ * the door repairs the bare tokens (outside string literals) with the
+ * overflow that re-parses to the same values. `nan` cannot arise: JSON
+ * spells no NaN and JSON.stringify writes none — refused if ever met. */
+function repairNonFinite(wire) {
+  let out = "";
+  let i = 0;
+  const n = wire.length;
+  while (i < n) {
+    const c = wire[i];
+    if (c === '"') { // a string literal copies verbatim ("inf" is a value)
+      const start = i++;
+      while (i < n && wire[i] !== '"') {
+        i += wire[i] === "\\" ? 2 : 1;
+      }
+      i++; // the closing quote
+      out += wire.slice(start, i);
+    } else if (c === "i" && wire.startsWith("inf", i)) {
+      out += "1e400";
+      i += 3;
+    } else if (c === "-" && wire.startsWith("-inf", i)) {
+      out += "-1e400";
+      i += 4;
+    } else if (c === "n" && wire.startsWith("nan", i)) {
+      throw new YamlError("a NaN has no JSON spelling", 0, 0);
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
+/** parseJson's body: the strict gate + DOM door on the engine side, the
+ * value through JSON.parse on ours. The two input doors are parseJsonTape's
+ * (text crosses through the one-encodeInto cstr(); UTF-8 bytes through one
+ * HEAPU8.set). Throws YamlError with line/column on anything the strict
+ * grammar refuses. */
+function parseJsonCore(mod, data) {
+  jsonProbe(mod, "parseJson");
+  const [ptr, len] = typeof data === "string"
+    ? cstr(mod, data)
+    : bytesIn(mod, data, "parseJson", "JSON bytes");
+  try {
+    if (mod._yeptris_wasm_json_load(ptr, len) !== 0) {
+      throw failFrom(mod);
+    }
+    const wire = decodeOut(mod);
+    try {
+      return JSON.parse(wire);
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        return JSON.parse(repairNonFinite(wire)); // the non-finite corner
+      }
+      throw err;
+    }
+  } finally {
+    freeCstr(mod, ptr);
+    mod._yeptris_wasm_out_free(); // idempotent (frees NULL = no-op)
+  }
+}
+
+/** serializeJson's options door: pretty (boolean) and — with pretty — the
+ * indent unit: a string (written verbatim per depth, JSON.stringify's
+ * contract) or a non-negative integer (that many spaces). Unknown or
+ * mistyped options throw TypeError (the dump precedent); nothing is
+ * silently ignored. */
+function parseSerializeJsonOptions(options, who) {
+  const o = { pretty: false, indent: undefined }; // undefined = two spaces
+  if (options === undefined || options === null) {
+    return o;
+  }
+  if (typeof options !== "object") {
+    throw new TypeError(`yeptris: ${who} options must be an object`);
+  }
+  for (const key of Object.keys(options)) {
+    if (key !== "pretty" && key !== "indent") {
+      throw new TypeError(
+        `yeptris: ${who} option "${key}" is not supported (the surface is pretty + indent)`);
+    }
+  }
+  if (options.pretty !== undefined) {
+    if (typeof options.pretty !== "boolean") {
+      throw new TypeError(`yeptris: ${who} option pretty must be a boolean`);
+    }
+    o.pretty = options.pretty;
+  }
+  if (options.indent !== undefined) {
+    if (!o.pretty) {
+      throw new TypeError(`yeptris: ${who} option indent needs pretty: true`);
+    }
+    const n = options.indent;
+    if (typeof n === "number") {
+      if (!Number.isInteger(n) || n < 0) {
+        throw new TypeError(
+          `yeptris: ${who} option indent must be a non-negative integer or a string`);
+      }
+      o.indent = " ".repeat(n);
+    } else if (typeof n === "string") {
+      o.indent = n;
+    } else {
+      throw new TypeError(
+        `yeptris: ${who} option indent must be a non-negative integer or a string — got ${typeof n}`);
+    }
+  }
+  return o;
+}
+
+/** serializeJson's body: V8 draws the wire (JSON.stringify — toJSON,
+ * `undefined`, BigInt and cycle semantics stay native), the strict gate
+ * types it, the engine's writer answers the text. Compact by default
+ * (JSON.stringify's shape, the json gem's float spellings); pretty
+ * answers JSON.pretty_generate's shape. Throws YamlError when the wire
+ * fails the strict gate — a lone surrogate is the one JSON.stringify
+ * output it refuses (malformed JS text has no UTF-8 spelling). */
+function serializeJsonCore(mod, value, options) {
+  jsonProbe(mod, "serializeJson");
+  const { pretty, indent } = parseSerializeJsonOptions(options, "serializeJson");
+  const text = JSON.stringify(value);
+  if (text === undefined) {
+    throw new TypeError(
+      "yeptris: serializeJson needs a JSON-serializable value — JSON.stringify answered undefined");
+  }
+  let ind = null;
+  try {
+    if (indent !== undefined) {
+      ind = cstr(mod, indent);
+    }
+    return run(mod, mod._yeptris_wasm_json_dump, text, pretty ? 1 : 0,
+               ind === null ? 0 : ind[0], ind === null ? 0 : ind[1]);
+  } finally {
+    if (ind !== null) {
+      freeCstr(mod, ind[0]);
+    }
+  }
+}
+
 function dumpCore(mod, json, options) {
   const text = typeof json === "string" ? json : JSON.stringify(json);
   let canonical = 0;
@@ -2773,6 +2942,49 @@ export async function loadJSON(yaml) {
   return loadJSONCore(m, yaml);
 }
 
+/** Parse STRICT JSON (RFC 8259) into a JavaScript value — the engine's
+ * strict-JSON DOM door (yeptris_parse_json; ruby Yeptris::JSON.load, py
+ * yeptris.json.loads, rs yeptris::json::parse parity — yeptris-ts#103),
+ * not the YAML door load() rides. The value is what load() answers
+ * (objects/arrays/strings/numbers/booleans/null; duplicate keys keep the
+ * last, V8's own law), materialized by JSON.parse from the engine's
+ * compact render. `data` is a string (encoded once, natively) or UTF-8
+ * BYTES — Uint8Array/ArrayBuffer/any typed array or DataView view.
+ *
+ * What the strict grammar refuses throws YamlError with the violating
+ * byte's line/column: comments, trailing commas, single/unquoted keys,
+ * NaN/Infinity, leading zeros, `+1`/`.5`/`1.`, a BOM, raw controls in
+ * strings, a lone surrogate escape, ill-formed UTF-8, trailing garbage
+ * and a second document (`{}` `{}`); trailing whitespace is fine. Two
+ * engine laws differ from JSON.parse: nesting past the strict reader's
+ * cap refuses (256 levels on this engine) and a non-finite number
+ * (1e400) answers Infinity exactly as JSON.parse does. */
+export async function parseJson(data) {
+  const m = await mod();
+  return parseJsonCore(m, data);
+}
+
+/** Serialize a JSON-serializable value as STRICT JSON through the
+ * engine's JSON writer (yeptris_serialize_json_ex; ruby Yeptris::JSON.dump,
+ * py yeptris.json.dumps, rs yeptris::json::serialize parity): compact by
+ * default — JSON.stringify's shape (no padding, no trailing newline) with
+ * the json gem's float spellings (json.h's ONE printer: 1e-7 is
+ * "0.0000001", 1e14 "100000000000000.0"; integral text stays integral).
+ * The value crosses as JSON.stringify's text, so toJSON, `undefined`,
+ * BigInt and cycle semantics are V8's own (NaN/Infinity answer "null").
+ *
+ * options: `pretty` (true: JSON.pretty_generate's shape — one entry per
+ * line, ": " after keys, empty collections inline) and, with it,
+ * `indent` — a string written verbatim per depth (default two spaces) or
+ * a non-negative integer (that many spaces). Unknown or mistyped options
+ * throw TypeError. Throws YamlError when JSON.stringify's text fails the
+ * strict gate (a lone surrogate — malformed JS text has no UTF-8
+ * spelling). */
+export async function serializeJson(value, options) {
+  const m = await mod();
+  return serializeJsonCore(m, value, options);
+}
+
 // ---- the async entries (initialize on demand) ---------------------------
 
 /** Parse YAML text and return EVERY event of the stream as an array
@@ -2872,6 +3084,17 @@ export function loadAllSync(yaml, options) {
 /** loadJSON's Sync twin. Throws unless the module is initialized. */
 export function loadJSONSync(yaml) {
   return loadJSONCore(requireMod("loadJSONSync"), yaml);
+}
+
+/** parseJson's Sync twin (string or UTF-8 bytes input). Throws unless
+ * the module is initialized. */
+export function parseJsonSync(data) {
+  return parseJsonCore(requireMod("parseJsonSync"), data);
+}
+
+/** serializeJson's Sync twin. Throws unless the module is initialized. */
+export function serializeJsonSync(value, options) {
+  return serializeJsonCore(requireMod("serializeJsonSync"), value, options);
 }
 
 /** events' Sync twin. Throws unless the module is initialized. */
