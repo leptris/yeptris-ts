@@ -31,6 +31,8 @@ const yaml = await dump({ name: "yeptris", langs: ["c", "rust"] });
 | `load(yaml, options?)` | The document as a JavaScript value (malformed input throws `YamlError` with line/column). A multi-document stream answers with the FIRST document. With a validation gate armed (below) it validates BEFORE loading. Strict-JSON text answers through V8's own `JSON.parse` — the same tree, key order included: JSON is a subset of YAML 1.2, and nothing crossing the wasm boundary builds JavaScript values faster than the native parser. |
 | `loadAll(yaml, options?)` | Every document of a multi-document stream, in stream order (`js-yaml` parity; an empty stream answers `[]`; a strict-JSON text is one document). An armed gate validates the whole stream first. |
 | `loadJSON(yaml)` | Byte-minimal JSON — `JSON.stringify`'s shape: no padding space after `:` or between members, no trailing newline. Strict-JSON text answers its own compact form (its spelling, insignificant whitespace removed); anything else is the engine's compact render. |
+| `parseJson(data)` | **Strict JSON** (RFC 8259) → a JavaScript value, through the engine's strict-JSON DOM door (`yeptris_parse_json`; the wasm twin of ruby `Yeptris::JSON.load`, py `yeptris.json.loads`, rs `yeptris::json::parse` — #103). The value is what `load()` answers; the verdict is the strict grammar's: comments, trailing commas, single/unquoted keys, NaN/Infinity, leading zeros, a BOM, raw controls in strings, trailing garbage and a second document throw `YamlError` with the violating byte's line/column (the YAML door `load()` accepts most of those). `data` is a string or UTF-8 bytes (`Uint8Array`/`Buffer`/`ArrayBuffer`/any typed view). |
+| `serializeJson(value, options?)` | A JSON-serializable value → **strict JSON** through the engine's JSON writer (`yeptris_serialize_json_ex` / `_pretty`; ruby `Yeptris::JSON.dump`, py `yeptris.json.dumps`, rs `yeptris::json::serialize` parity). Compact by default — `JSON.stringify`'s shape with the json gem's float spellings (`1e-7` → `0.0000001`; integral text stays integral). Options: `pretty` (JSON.pretty_generate's shape = `JSON.stringify(v, null, indent)`) and, with it, `indent` (a string, or a non-negative integer = that many spaces; default two). |
 | `dump(json, options?)` | JSON text (or any JSON-serializable value) to YAML in **block style** — `js-yaml`'s shape (below). Options (js-yaml parity names over the engine's `yeptris_emit_options`): `flow` (true: every collection flow, keys and strings double-quoted — the form the default answered before #86; js-yaml's `flowLevel: 0`), `lineWidth` (the fold column, default 80, `-1` disables folding), `canonical` (the engine's fixed form). `indent`/`flowLevel` have no engine option and are rejected, never silently ignored. |
 | `events(yaml, options?)` | Every event of the stream as an array of plain objects, in stream order: the engine's recorder bulk drain (one wasm crossing per stream). The normalized event vocabulary is shared with the ruby/py/rs faces and documented as data in [`test/fixtures/events.json`](test/fixtures/events.json). |
 | `validate(input, options?)` | The WHOLE validation report: every diagnostic, in engine order (`[]` when valid). |
@@ -103,7 +105,7 @@ because the FIRST call may initialize the module. After one
 `loadSync`, `loadAllSync`, `loadJSONSync`, `dumpSync`, `eventsSync`,
 `validateSync`, `isValidSync`, `compileSchemaSync`, `compilePlanSync`,
 `parseJsonTapeSync`, `parseJsonTapeColumnsSync`, `loadCborSync`, `loadCborAllSync`, `dumpCborSync`,
-`dumpCborAllSync`, `versionSync` —
+`dumpCborAllSync`, `parseJsonSync`, `serializeJsonSync`, `versionSync` —
 same arguments, same answers, no `Promise`. Each `*Sync` form refuses
 to run uninitialized (the lazy import is an async door) and names the
 way out in the error; the `Schema`/`Plan`/`JsonTape` handles' own
@@ -143,6 +145,69 @@ that is YAML instead keeps its recorded styles (the pre-#86 fidelity
 door). Before #86 the default emitted *flow* style with quoted keys —
 2.7x js-yaml's bytes on a 2.9 MB document; `{ flow: true }` answers
 that form.
+
+### Strict JSON (`parseJson` / `serializeJson`)
+
+The JSON door the other runtimes expose — the engine's strict-JSON DOM
+route (`yeptris_parse_json`, the RFC 8259 gate and the DOM door) and its
+JSON writer — as the wasm twin of ruby `Yeptris::JSON.load`/`dump`, py
+`yeptris.json.loads`/`dumps` and rs `yeptris::json::parse`/`serialize`
+(#103). `load()` keeps answering strict-JSON text through V8's own
+`JSON.parse` (nothing crossing the boundary builds values faster); this
+door is the engine lane itself, with the strict grammar's verdicts:
+
+```js
+import { parseJson, serializeJson } from "yeptris";
+
+await parseJson('{"a": [1, 2.5, true, null], "s": "é😀"}');
+// { a: [1, 2.5, true, null], s: 'é😀' }  — the value load() answers
+
+await parseJson('{"a": 1, "b": [1, 2,],}');   // throws YamlError
+// not strict JSON at byte 20 (line 1, column 21)
+```
+
+Refused with `YamlError` carrying the violating byte's line/column (all
+of it parses through the YAML door): comments, trailing commas, single
+or unquoted keys, `NaN`/`Infinity`, leading zeros, `+1`/`.5`/`1.`, a
+BOM, raw controls inside strings, lone surrogate escapes, ill-formed
+UTF-8 bytes, trailing garbage and a second document. Trailing
+whitespace is fine; duplicate keys keep the last value (V8's law); a
+non-finite number (`1e400`) answers `Infinity` as `JSON.parse` does.
+Two engine laws differ from `JSON.parse`: nesting past the strict
+reader's cap (256 levels) refuses, and a lone surrogate escape refuses.
+Input is a string or UTF-8 bytes (`Uint8Array`/`Buffer`/`ArrayBuffer`/
+any typed view — the tape face's bytes door, no encode).
+
+```js
+await serializeJson({ a: 1, b: "x", c: [1, 2.5, true, null] });
+// {"a":1,"b":"x","c":[1,2.5,true,null]}   — JSON.stringify's shape
+
+await serializeJson({ a: 1, b: [1, { c: "x" }], d: {} }, { pretty: true });
+// {
+//   "a": 1,
+//   "b": [
+//     1,
+//     {
+//       "c": "x"
+//     }
+//   ],
+//   "d": {}
+// }
+
+await serializeJson({ a: 1e-7 });  // {"a":0.0000001}  — the json gem's
+                                   // float spelling, not V8's 1e-7
+```
+
+The value crosses as `JSON.stringify`'s text (so `toJSON`, `undefined`,
+BigInt and cycle semantics stay V8's — `NaN`/`Infinity` answer `null`),
+the strict gate types it, and the engine's writer answers with the one
+float printer every yeptris runtime shares (json.h's: plain notation
+over [1e-9, 1e15), the json gem's digits — `1e23` is
+`9.999999999999999e+22`, which round-trips exactly). `pretty` answers
+`JSON.pretty_generate`'s shape — byte-equal to `JSON.stringify(v, null,
+indent)` — with `indent` a string (written verbatim per depth) or a
+non-negative integer (that many spaces; default two). Options are
+strict: unknown keys, or `indent` without `pretty`, throw `TypeError`.
 
 ## Validation
 

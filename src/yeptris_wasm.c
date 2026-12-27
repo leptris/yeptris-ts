@@ -499,6 +499,124 @@ int yeptris_wasm_json_compact(const char *data, size_t len) {
     return YEPTRIS_OK;
 }
 
+/* ---- the strict-JSON DOM door (yeptris-ts#103) --------------------------
+ *
+ * The wasm twin of the ruby Yeptris::JSON.load / py yeptris.json.loads /
+ * rs yeptris::json::parse pair: yeptris_parse_json is the RFC 8259 gate
+ * (scan/json.c's one truth — a comment, a trailing comma, single quotes,
+ * NaN, a leading zero, a second document all refuse there) AND the DOM
+ * door (a lazy tape or a built tree), and the engine's JSON writer
+ * carries the tree back to the host, which materializes it with V8's
+ * JSON.parse — load()'s own materialization door. The YAML engine never
+ * runs on this lane: that is the whole point (the strict route is what
+ * the other runtimes price).
+ *
+ * The strict gate reports a BYTE OFFSET, not a mark (json.h: "the
+ * violation offset"; parse.c sets line/column 0), so the shim converts
+ * the offset to the 1-based line/column the YAML door reports — one
+ * error type carries both facts across this boundary.
+ */
+static void capture_json_error(const char *data, size_t len) {
+    uint32_t line = 0;
+    uint32_t col = 0;
+    const char *msg = yeptris_last_error(&line, &col);
+    snprintf(last_error, sizeof last_error, "%s", msg ? msg : "parse failed");
+    last_error_line = (int)line;
+    last_error_column = (int)col;
+    if (line != 0 || col != 0) {
+        return; /* a mark rode the channel: the engine's own position */
+    }
+    /* parse.c's strict messages spell the offset: "not strict JSON at
+     * byte %zu" / "ill-formed UTF-8 at byte %zu" */
+    static const char k_at[] = " at byte ";
+    const char *at = strstr(last_error, k_at);
+    if (at == NULL) {
+        return;
+    }
+    size_t off = (size_t)strtoul(at + (sizeof k_at - 1), NULL, 10);
+    if (off > len) {
+        off = len;
+    }
+    size_t ln = 1;
+    size_t line_start = 0;
+    for (size_t i = 0; i < off; i++) {
+        if (data[i] == '\n') {
+            ln++;
+            line_start = i + 1;
+        }
+    }
+    last_error_line = (int)ln;
+    last_error_column = (int)(off - line_start + 1); /* a BYTE column, like the YAML door */
+}
+
+/* The two doors' shared failure: the status, with the position set. */
+static int yw_json_fail(YeptrisDocument doc, const char *data, size_t len, YeptrisStatus st) {
+    if (doc != NULL) {
+        yeptris_document_free(doc);
+    }
+    capture_json_error(data, len);
+    return (int)st;
+}
+
+/* Strict JSON in -> the same document as byte-minimal JSON out (the
+ * compact render, yw_json). Statuses: YEPTRIS_OK (published), else the
+ * strict verdict's code with line/column set. */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_json_load(const char *data, size_t len) {
+    YeptrisStatus st = YEPTRIS_OK;
+    YeptrisDocument doc = yeptris_parse_json(data, len, &st);
+    if (doc == NULL || st != YEPTRIS_OK) {
+        return yw_json_fail(doc, data, len, st);
+    }
+    size_t out_len = 0;
+    char *out = yw_json(doc, &out_len);
+    yeptris_document_free(doc);
+    if (out == NULL) {
+        /* json.h: a document with no JSON spelling answers NULL — the
+         * strict gate let a non-finite number through (1e400) and the
+         * writer refuses to spell "inf" */
+        capture_plain("the document has no JSON spelling (a non-finite number?)");
+        return YEPTRIS_ERROR_PARSE;
+    }
+    publish_out(out, out_len);
+    return YEPTRIS_OK;
+}
+
+/* JSON wire in -> strict JSON out (serializeJson's leg; the py binding's
+ * dumps fast route). The host crosses the value as JSON.stringify's text
+ * (V8's own wire — toJSON, undefined and cycle semantics stay native),
+ * the STRICT gate types it (never the YAML engine: the wire is JSON by
+ * construction), and the engine's JSON writer answers:
+ *   pretty == 0 — yeptris_serialize_json_ex(compact = 1): JSON.generate /
+ *                 JSON.stringify's shape, the json.h float printer;
+ *   pretty != 0 — yeptris_serialize_json_pretty: JSON.pretty_generate's
+ *                 shape (one entry per line, ": " after keys, empty
+ *                 collections inline); indent is the indent unit written
+ *                 verbatim per depth (NULL / 0 = the engine's two spaces).
+ * The writer's trailing newline is dropped — JSON.stringify emits none. */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_json_dump(const char *data, size_t len, int pretty, const char *indent,
+                           size_t indent_len) {
+    YeptrisStatus st = YEPTRIS_OK;
+    YeptrisDocument doc = yeptris_parse_json(data, len, &st);
+    if (doc == NULL || st != YEPTRIS_OK) {
+        return yw_json_fail(doc, data, len, st);
+    }
+    size_t out_len = 0;
+    char *out = pretty ? yeptris_serialize_json_pretty(doc, &out_len, indent, indent_len)
+                       : yeptris_serialize_json_ex(doc, &out_len, 1);
+    yeptris_document_free(doc);
+    if (out == NULL) {
+        capture_plain("json serialization failed");
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    if (out_len > 0 && out[out_len - 1] == '\n') {
+        out[--out_len] = '\0'; /* the buffer is NUL-terminated past len */
+    }
+    publish_out(out, out_len);
+    return YEPTRIS_OK;
+}
+
 /* The dump-options face (emit.h's yeptris_emit_options): canonical
  * selects the engine's fixed form (flow collections, quoted strings,
  * typed words, shortest floats); best_width folds flow collections

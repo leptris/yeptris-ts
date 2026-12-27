@@ -361,6 +361,50 @@ export declare function loadAll(
  * the FIRST document. */
 export declare function loadJSON(yaml: string): Promise<string>;
 
+/** Parse STRICT JSON (RFC 8259) into a JavaScript value — the engine's
+ * strict-JSON DOM door (`yeptris_parse_json`; ruby `Yeptris::JSON.load`,
+ * py `yeptris.json.loads`, rs `yeptris::json::parse` parity — #103), not
+ * the YAML door `load()` rides. The value is what `load()` answers
+ * (objects/arrays/strings/numbers/booleans/null); duplicate keys keep
+ * the LAST value (V8's own law). `data` is a string or UTF-8 bytes
+ * (Uint8Array/ArrayBuffer/any typed array or DataView view). Throws
+ * YamlError with the violating byte's line/column on anything the
+ * strict grammar refuses: comments, trailing commas, single/unquoted
+ * keys, NaN/Infinity, leading zeros, a BOM, raw controls in strings, a
+ * lone surrogate escape, ill-formed UTF-8, trailing garbage, a second
+ * document, and nesting past the strict reader's cap. Trailing
+ * whitespace is fine; a non-finite number (1e400) answers Infinity
+ * exactly as JSON.parse does. */
+export declare function parseJson(data: string | Bytes): Promise<unknown>;
+
+/** Options for serializeJson (the ruby `pretty:`/`indent:` names). */
+export interface SerializeJsonOptions {
+  /** JSON.pretty_generate's shape — one entry per line, ": " after
+   *  keys, ",\\n" + indent between entries, empty collections inline.
+   *  Default false: compact, JSON.stringify's shape. */
+  pretty?: boolean;
+  /** The pretty indent unit, written verbatim per depth: a string
+   *  (default two spaces) or a non-negative integer (that many spaces).
+   *  Requires `pretty: true`. */
+  indent?: string | number;
+}
+
+/** Serialize a JSON-serializable value as STRICT JSON through the
+ * engine's JSON writer (`yeptris_serialize_json_ex` / `_pretty`; ruby
+ * `Yeptris::JSON.dump`, py `yeptris.json.dumps`, rs
+ * `yeptris::json::serialize` parity — #103). The value crosses as
+ * JSON.stringify's text, so toJSON, `undefined`, BigInt and cycle
+ * semantics stay V8's (NaN/Infinity answer "null"). Compact by default —
+ * JSON.stringify's shape with the json gem's float spellings (json.h's
+ * ONE printer: 1e-7 is "0.0000001", 1e14 "100000000000000.0"; integral
+ * text stays integral). Throws TypeError on an unsupported or mistyped
+ * option; YamlError when the wire fails the strict gate (a lone
+ * surrogate — malformed JS text has no UTF-8 spelling). */
+export declare function serializeJson(
+  value: unknown,
+  options?: SerializeJsonOptions,
+): Promise<string>;
+
 /** One normalized parse event (the recorder's bulk drain). Absent
  * properties are omitted, never null. */
 export interface YamlEvent {
@@ -585,6 +629,16 @@ export declare function loadAllSync(
 /** loadJSON's Sync twin (byte-minimal JSON). Throws unless the module
  * is initialized. */
 export declare function loadJSONSync(yaml: string): string;
+
+/** parseJson's Sync twin (string or UTF-8 bytes input). Throws unless
+ * the module is initialized. */
+export declare function parseJsonSync(data: string | Bytes): unknown;
+
+/** serializeJson's Sync twin. Throws unless the module is initialized. */
+export declare function serializeJsonSync(
+  value: unknown,
+  options?: SerializeJsonOptions,
+): string;
 
 /** events' Sync twin. Throws unless the module is initialized. */
 export declare function eventsSync(
