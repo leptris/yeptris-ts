@@ -762,10 +762,31 @@ function eachDocumentCore(mod, yaml, vo) {
  * the resolver family every frame types through, "core" (default) or
  * "json"; max_depth — the per-frame nesting cap, 0 = the library
  * default (a frame past the cap fails as that frame's item and the
- * walk continues). Unknown or mistyped options throw TypeError. */
+ * walk continues). Unknown or mistyped options throw TypeError.
+ *
+ * input (yeptris-ts#101): a string rides the one-shot walk above
+ * unchanged; bytes (Uint8Array/Buffer/ArrayBuffer/view) ride as a
+ * one-chunk stream; a WHATWG ReadableStream of Uint8Array/string
+ * chunks, or any (async) iterable of them, is parsed CHUNK BY CHUNK
+ * over the recorder's chunked feed — the whole stream is never
+ * buffered (the window holds the current document only) and a
+ * document is yielded the moment its boundary is sealed. The items,
+ * indices and options are the same on both doors; the same error
+ * class carries the position. Documents materialize through the
+ * engine's stream iterator (load's serialize door), so a stream's
+ * documents equal the one-shot stream's by construction. */
 export async function* eachDocument(yaml, options) {
   const m = await mod();
-  yield* eachDocumentCore(m, yaml, parseEachOptions(options, "eachDocument"));
+  const vo = parseEachOptions(options, "eachDocument");
+  const kind = inputKind(yaml, "eachDocument");
+  if (kind === "text") {
+    yield* eachDocumentCore(m, yaml, vo);
+    return;
+  }
+  streamProbe(m, "eachDocument");
+  const chunks = kind === "bytes" ? singleChunk(toChunkBytes(yaml, "eachDocument"))
+                                  : inputChunks(yaml, "eachDocument");
+  yield* streamWalk(m, chunks, vo, "eachDocument");
 }
 
 /** eachDocument's Sync twin: a sync generator over an initialized
@@ -1067,6 +1088,60 @@ function decodeArena(u8, off, len) {
   return utf8Decoder.decode(u8.subarray(off, off + len));
 }
 
+/** The recorder's bulk drain -> plain event objects (the one-shot
+ * events() face and the streaming eachEvent() face share this
+ * decoder: the record layout is ABI-pinned, 44 bytes). Heap views
+ * fetched AFTER the call: the feed may have grown the memory, and
+ * the exported views are re-bound on growth. */
+function decodeEventRecords(mod, n, recs, arena) {
+  const u8 = mod.HEAPU8;
+  const u32 = mod.HEAPU32;
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const base = recs + i * EV_RECORD_SIZE;
+    const p = base >> 2;
+    const type = u8[base];
+    const flags = u8[base + 2];
+    const ev = {
+      type: EV_KINDS[type],
+      line: u32[p + 1],
+      column: u32[p + 2],
+      endLine: u32[p + 3],
+      endColumn: u32[p + 4],
+    };
+    const valueLen = u32[p + 6];
+    if (valueLen !== 0) {
+      ev.value = decodeArena(u8, arena + u32[p + 5], valueLen);
+    }
+    const anchorLen = u32[p + 8];
+    if (anchorLen !== 0) {
+      ev.anchor = decodeArena(u8, arena + u32[p + 7], anchorLen);
+    }
+    const tagLen = u32[p + 10];
+    if (tagLen !== 0) {
+      ev.tag = decodeArena(u8, arena + u32[p + 9], tagLen);
+    }
+    if (type === 9) { // scalar
+      const style = u8[base + 1];
+      if (style !== 0) {
+        ev.style = EV_STYLES[style];
+      }
+      if ((flags & EF_IMPLICIT) !== 0) {
+        ev.implicit = true;
+      }
+      ev.tagId = EV_TAG_IDS[u8[base + 3]];
+    }
+    if ((flags & EF_FLOW) !== 0) {
+      ev.flow = true;
+    }
+    if ((type === 3 || type === 4) && (flags & EF_EXPLICIT) !== 0) {
+      ev.explicit = true;
+    }
+    out[i] = ev;
+  }
+  return out;
+}
+
 function eventsCore(mod, yaml, options) {
   const [ptr, len] = cstr(mod, yaml);
   try {
@@ -1080,59 +1155,546 @@ function eventsCore(mod, yaml, options) {
     const n = mod._yeptris_wasm_event_count();
     const recs = mod._yeptris_wasm_event_records();
     const arena = mod._yeptris_wasm_event_arena();
-    // Heap views fetched AFTER the call: the feed may have grown the
-    // memory, and the exported views are re-bound on growth.
-    const u8 = mod.HEAPU8;
-    const u32 = mod.HEAPU32;
-    const out = new Array(n);
-    for (let i = 0; i < n; i++) {
-      const base = recs + i * EV_RECORD_SIZE;
-      const p = base >> 2;
-      const type = u8[base];
-      const flags = u8[base + 2];
-      const ev = {
-        type: EV_KINDS[type],
-        line: u32[p + 1],
-        column: u32[p + 2],
-        endLine: u32[p + 3],
-        endColumn: u32[p + 4],
-      };
-      const valueLen = u32[p + 6];
-      if (valueLen !== 0) {
-        ev.value = decodeArena(u8, arena + u32[p + 5], valueLen);
-      }
-      const anchorLen = u32[p + 8];
-      if (anchorLen !== 0) {
-        ev.anchor = decodeArena(u8, arena + u32[p + 7], anchorLen);
-      }
-      const tagLen = u32[p + 10];
-      if (tagLen !== 0) {
-        ev.tag = decodeArena(u8, arena + u32[p + 9], tagLen);
-      }
-      if (type === 9) { // scalar
-        const style = u8[base + 1];
-        if (style !== 0) {
-          ev.style = EV_STYLES[style];
-        }
-        if ((flags & EF_IMPLICIT) !== 0) {
-          ev.implicit = true;
-        }
-        ev.tagId = EV_TAG_IDS[u8[base + 3]];
-      }
-      if ((flags & EF_FLOW) !== 0) {
-        ev.flow = true;
-      }
-      if ((type === 3 || type === 4) && (flags & EF_EXPLICIT) !== 0) {
-        ev.explicit = true;
-      }
-      out[i] = ev;
-    }
-    return out;
+    return decodeEventRecords(mod, n, recs, arena);
   } finally {
     // the drain is decoded: release the recorder (nothing retained
     // past this call — the answer left the heap as JS objects)
     mod._yeptris_wasm_events_free();
   }
+}
+
+// ---- the streaming faces (Web Streams + async iterators; yeptris-ts#101) ---
+//
+// The issue-101 ask: a stream must never be buffered whole, and a
+// document must be yielded the moment its boundary is sealed. Two
+// engine handles per stream (shim slots, so interleaved walks cannot
+// clobber each other):
+//
+//   the RECORDER (events.h) is the SEALING ORACLE. Each chunk feeds
+//   it once (yeptris_recorder_feed; final only at the stream's end);
+//   the engine's resumable stepping parses every document the moment
+//   its boundary arrives, and the DOCUMENT_END count in the feed's
+//   drain says exactly how many documents are complete in the window
+//   below. (The framer alone cannot tell a complete trailing document
+//   from a partial one — at its EOF every parse finishes.) The same
+//   drain is eachEvent's source: the one-shot events() bulk drain,
+//   per chunk.
+//
+//   the FRAMER (parse.h's stream iterator) is the DOCUMENT DOOR. Per
+//   batch the host copies its unconsumed window in and steps the
+//   iterator once per document the recorder sealed: each step is the
+//   document's JSON through load's serialize door (JSON.parse here —
+//   the eachDocument(string) materialization, byte for byte), and a
+//   failed step answers the failed frame's OWN line/col and resyncs
+//   (the tolerant walk's law). The window then advances past the
+//   step's slice — read out of the iterator's ACTIVE buffer, so a
+//   NEL/LS/PS normalization copy never misaligns the host's raw
+//   window.
+//
+// The window holds the bytes since the last consumed document
+// boundary: bounded by the largest document, never the whole stream
+// (the yeptris_iterparse contract). A consumer breaking out of the
+// `for await` early closes the framer and the recorder in the
+// generator's finally — every heap span on every path.
+//
+// The faces: eachDocument(input) accepts a string (the shipped
+// one-shot walk, untouched), bytes (one chunk), a ReadableStream of
+// Uint8Array/string chunks, or any (async) iterable of them, and
+// yields the same EachDocumentResult items either way. loadAllAsync
+// rides the same walk (all-or-nothing: the first failed document
+// raises YamlError), loadAsync answers the first document and
+// releases the stream, and eachEvent(input) is the events() iterator
+// over chunks.
+
+const EMPTY_BYTES = new Uint8Array(0);
+
+/** The capability probe (the cbor/each_open_ex precedent): the
+ * streaming faces ride NEW exports, so a dist built before the face
+ * lacks them — refused loudly at call time, naming the way out. */
+function streamProbe(mod, who) {
+  if (typeof mod._yeptris_wasm_stream_open !== "function") {
+    throw new Error(
+      `yeptris: ${who} needs a dist rebuilt with build.sh — the loaded wasm ` +
+        "predates the streaming faces (stale artifact)");
+  }
+}
+
+/** The stream door's input kinds: "text" (a string — the one-shot
+ * faces' contract), "bytes" (one buffer = a one-chunk stream), or
+ * "stream" (a WHATWG ReadableStream, or any async- or sync-iterable
+ * of chunks). Anything else is refused with the candidates named. */
+function inputKind(input, who) {
+  if (typeof input === "string") return "text";
+  if (input === null || input === undefined) {
+    throw new TypeError(`yeptris: ${who} needs an input — a string, bytes, or a stream`);
+  }
+  if (input instanceof ArrayBuffer || ArrayBuffer.isView(input)) return "bytes";
+  if (typeof input.getReader === "function") return "stream";
+  if (typeof input[Symbol.asyncIterator] === "function") return "stream";
+  if (typeof input[Symbol.iterator] === "function") return "stream";
+  throw new TypeError(
+    `yeptris: ${who} takes a string, Uint8Array/ArrayBuffer bytes, a ` +
+      `ReadableStream, or an (async) iterable of chunks — got ${typeof input}`);
+}
+
+/** One stream chunk as bytes: strings encode once (the text faces'
+ * UTF-8 law), Buffer/Uint8Array ride as views (no copy), any other
+ * ArrayBuffer view or ArrayBuffer wraps. */
+function toChunkBytes(value, who) {
+  if (typeof value === "string") return encoder.encode(value);
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  throw new TypeError(
+    `yeptris: ${who} stream chunks must be Uint8Array/Buffer or a string — got ` +
+      (value === null ? "null" : typeof value));
+}
+
+/** The chunk source over a ReadableStream or any (async) iterable.
+ * Yields Uint8Array chunks; the finally releases the source (a
+ * ReadableStream's reader is cancelled, an iterator's return() runs),
+ * so a consumer's early break stops the producer. A source failure
+ * (a read() rejection) propagates untouched — it is I/O, not a
+ * YamlError. */
+async function* inputChunks(input, who) {
+  if (typeof input.getReader === "function") {
+    const reader = input.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        yield toChunkBytes(value, who);
+      }
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {
+        // a cancelled/errored stream's rejection is not the consumer's
+        // failure to see (the walk's own error, if any, travels first)
+      }
+    }
+  }
+  const it =
+    typeof input[Symbol.asyncIterator] === "function"
+      ? input[Symbol.asyncIterator]()
+      : input[Symbol.iterator]();
+  try {
+    for (;;) {
+      const { done, value } = await it.next();
+      if (done) return;
+      yield toChunkBytes(value, who);
+    }
+  } finally {
+    try {
+      await it.return?.();
+    } catch {
+      // the source's own cleanup refusal does not mask the walk
+    }
+  }
+}
+
+/** The one-chunk source for a single buffer (a Uint8Array/Buffer,
+ * ArrayBuffer, or typed view) — the bytes door of the stream faces. */
+async function* singleChunk(bytes) {
+  yield bytes;
+}
+
+/** The unified input door of the async load faces: a string encodes
+ * to one chunk, bytes ride as one chunk, a stream is read chunk by
+ * chunk. */
+function streamChunks(input, who) {
+  const kind = inputKind(input, who);
+  if (kind === "text") return singleChunk(encoder.encode(input));
+  if (kind === "bytes") return singleChunk(toChunkBytes(input, who));
+  return inputChunks(input, who);
+}
+
+/** The unconsumed window of a stream: the bytes since the last
+ * consumed document boundary, never the whole stream. A growable
+ * window with an amortized append (capacity is the largest document's
+ * high-water mark) and a free-tail consume. */
+class Window {
+  constructor() {
+    this.buf = new Uint8Array(0);
+    this.start = 0;
+    this.len = 0;
+  }
+  view() {
+    return this.buf.subarray(this.start, this.start + this.len);
+  }
+  append(chunk) {
+    const n = chunk.length;
+    if (n === 0) return;
+    if (this.start + this.len + n > this.buf.length) {
+      if (this.len + n <= this.start) {
+        // the consumed prefix is slack: compact in place, no growth
+        this.buf.copyWithin(0, this.start, this.start + this.len);
+      } else {
+        let cap = this.buf.length || 4096;
+        while (cap < this.len + n) cap *= 2;
+        const nb = new Uint8Array(cap);
+        nb.set(this.buf.subarray(this.start, this.start + this.len));
+        this.buf = nb;
+      }
+      this.start = 0;
+    }
+    this.buf.set(chunk, this.start + this.len);
+    this.len += n;
+  }
+  consume(n) {
+    this.start += n;
+    this.len -= n;
+    if (this.len === 0) this.start = 0;
+  }
+  replace(bytes) {
+    // the framer's normalized tail (a NEL/LS/PS copy): `bytes` is a
+    // view over the heap span, copied before the framer closes
+    const cap = Math.max(4096, bytes.length);
+    if (this.buf.length < cap) this.buf = new Uint8Array(cap);
+    this.buf.set(bytes, 0);
+    this.start = 0;
+    this.len = bytes.length;
+  }
+  reset() {
+    this.start = 0;
+    this.len = 0;
+  }
+}
+
+/** stream_iter.c's next_marker: the tolerant walk's resync point — the
+ * next line-start `---`/`...` marker after the window's first line
+ * (raw bytes: the recovery path's best-effort law). Answers the
+ * marker's offset, or `bytes.length` when the window holds none. */
+function nextMarker(bytes) {
+  const len = bytes.length;
+  let i = 0;
+  while (i < len && bytes[i] !== 0x0a && bytes[i] !== 0x0d) i++;
+  if (i < len) i++;
+  let lineStart = true;
+  while (i < len) {
+    const ch = bytes[i];
+    if (ch === 0x0a || ch === 0x0d) {
+      lineStart = true;
+      i++;
+      continue;
+    }
+    if (lineStart && ch === 0x2d && i + 2 < len && bytes[i + 1] === 0x2d && bytes[i + 2] === 0x2d &&
+        (i + 3 === len || bytes[i + 3] === 0x20 || bytes[i + 3] === 0x0a ||
+         bytes[i + 3] === 0x0d || bytes[i + 3] === 0x09)) {
+      return i;
+    }
+    if (lineStart && ch === 0x2e && i + 2 < len && bytes[i + 1] === 0x2e && bytes[i + 2] === 0x2e &&
+        (i + 3 === len || bytes[i + 3] === 0x20 || bytes[i + 3] === 0x0a ||
+         bytes[i + 3] === 0x0d || bytes[i + 3] === 0x09)) {
+      return i;
+    }
+    lineStart = false;
+    i++;
+  }
+  return len;
+}
+
+/** Feed one chunk span to the slot's recorder: the bytes cross into
+ * the heap once (HEAPU8.set), feed, and the span frees on every path.
+ * The zero-length (final) flush passes the NULL span. */
+function streamFeed(mod, h, bytes, final) {
+  const len = bytes.length;
+  if (len === 0) {
+    return mod._yeptris_wasm_stream_feed(h, 0, 0, final ? 1 : 0);
+  }
+  const ptr = heapAlloc(mod, len);
+  try {
+    mod.HEAPU8.set(bytes, ptr);
+    return mod._yeptris_wasm_stream_feed(h, ptr, len, final ? 1 : 0);
+  } finally {
+    freeCstr(mod, ptr);
+  }
+}
+
+/** The stream walk behind eachDocument(stream) / loadAllAsync /
+ * loadAsync: yields EachDocumentResult items in stream order — the
+ * same contract eachDocument(string) ships (a parse-class failure is
+ * one item carrying the failed document's own geometry, and the walk
+ * resumes at the next line-start marker; the stream-fatal classes
+ * end it). `chunks` is an async iterator of Uint8Array chunks. */
+async function* streamWalk(mod, chunks, vo, who) {
+  streamProbe(mod, who);
+  const schemaKind = vo.kind >= 0 ? vo.kind : 0;
+  let h = mod._yeptris_wasm_stream_open(schemaKind);
+  if (h < 0) throw failFrom(mod);
+  const win = new Window();
+  let sealed = 0; // documents the recorder sealed, not yet materialized
+  let index = 0; // the stream-global document index
+  let live = true; // the recorder is healthy
+  let pendingError = false; // a feed failed and its item is not yet reported
+  let resync = false; // a failure was reported; waiting for the next marker
+  let framing = false; // the framer is open over the window
+  let done = false;
+
+  const frameOpen = () => {
+    const bytes = win.view();
+    const ptr = heapAlloc(mod, bytes.length > 0 ? bytes.length : 1);
+    // the framer takes ownership of the span: it frees it on every
+    // path (the tape owned-twin law) — nothing to free here
+    mod.HEAPU8.set(bytes, ptr);
+    const st = mod._yeptris_wasm_frame_open(h, ptr, bytes.length, vo.kind, vo.maxDepth);
+    if (st !== 0) throw failFrom(mod);
+    framing = true;
+  };
+  const frameClose = () => {
+    if (framing) {
+      mod._yeptris_wasm_frame_close(h);
+      framing = false;
+    }
+  };
+  /** The window advances past the last step's slice: the remaining
+   * bytes copy out of the framer's ACTIVE buffer (the host's own
+   * bytes, or the iterator's NEL/LS/PS-normalized copy — reading the
+   * active buffer keeps the window aligned either way). */
+  const advanceWindow = () => {
+    const cursor = mod._yeptris_wasm_frame_cursor(h);
+    const buf = mod._yeptris_wasm_frame_buffer(h);
+    const blen = mod._yeptris_wasm_frame_buffer_len(h);
+    if (buf === 0 || cursor > blen) {
+      win.reset();
+      return;
+    }
+    win.replace(mod.HEAPU8.subarray(buf + cursor, buf + blen));
+  };
+  /** A fresh recorder over the window's current start: a failed feed
+   * is terminal for its recorder (one stream per recorder). */
+  const rebuild = () => {
+    frameClose();
+    mod._yeptris_wasm_stream_close(h);
+    h = mod._yeptris_wasm_stream_open(schemaKind);
+    if (h < 0) throw failFrom(mod);
+    live = true;
+    resync = false;
+  };
+  /** The tolerant walk's resync (the string face's next_marker law):
+   * the next line-start marker after the window's first line; the
+   * remainder re-feeds a fresh recorder from there. Without a marker
+   * the walk waits for more bytes (or ends, at the stream's end). */
+  const resyncFrom = (final) => {
+    const at = nextMarker(win.view());
+    if (at >= win.len) {
+      if (final) done = true;
+      else resync = true;
+      return;
+    }
+    win.consume(at);
+    rebuild();
+    const st = streamFeed(mod, h, win.view(), final);
+    sealed += mod._yeptris_wasm_stream_sealed(h);
+    if (st !== 0) {
+      live = false;
+      pendingError = true;
+    }
+  };
+  /** The frame-level error item: the failed frame's own line/col (the
+   * iterator's per-document status — the eachDocument(string) shape). */
+  const frameError = () =>
+    new YamlError(
+      mod.UTF8ToString(mod._yeptris_wasm_last_error()),
+      mod._yeptris_wasm_last_error_line(),
+      mod._yeptris_wasm_last_error_column());
+
+  /** The drain: materialize what the recorder sealed (the framer steps
+   * one document per seal), and on a failed frame — or a failed
+   * recorder feed — yield the item and resync. The framer opens over
+   * the CURRENT window and closes when the drain returns: the window
+   * grows with every chunk, so a framer copy never outlives a batch. */
+  const drain = function* (final) {
+    try {
+      for (;;) {
+        if (sealed > 0 || pendingError) {
+          const reportPending = sealed === 0; // a failed feed's item, not a seal
+          if (reportPending) pendingError = false;
+          if (!framing) frameOpen();
+          const st = mod._yeptris_wasm_frame_next(h);
+          const frameLive = st === 0 && mod._yeptris_wasm_frame_live(h) !== 0;
+          if (st === 0 && !frameLive) {
+            // the framer holds no more documents than the window's
+            // parsed extent: a seal divergence guard (never a loop), or
+            // the end of a stream whose failed feed reported nothing
+            sealed = 0;
+            if (reportPending) done = true;
+            return;
+          }
+          if (st === 0) {
+            if (reportPending) {
+              // the full window parses what the recorder's cut prefix
+              // refused: the framer's verdict is the walk's truth, and a
+              // fresh recorder re-parses the window from its new start
+              advanceWindow();
+              rebuild();
+              if (win.len > 0) {
+                const rs = streamFeed(mod, h, win.view(), final);
+                sealed += mod._yeptris_wasm_stream_sealed(h);
+                if (rs !== 0) {
+                  live = false;
+                  pendingError = true;
+                }
+              }
+            } else {
+              sealed--;
+              advanceWindow();
+            }
+            const document = JSON.parse(decodeOut(mod));
+            const itemIndex = index++;
+            yield { document, index: itemIndex, error: undefined };
+            continue;
+          }
+          // a failed frame: the item, then the tolerant resync
+          sealed = 0;
+          const fatal = st === ST_MEMORY || st === ST_ENCODING;
+          const error = frameError();
+          const itemIndex = index++;
+          resyncFrom(final);
+          yield { document: undefined, index: itemIndex, error };
+          if (fatal) {
+            done = true;
+            return;
+          }
+          continue;
+        }
+        return;
+      }
+    } finally {
+      frameClose();
+    }
+  };
+
+  try {
+    for await (const chunk of chunks) {
+      if (resync) {
+        win.append(chunk);
+        resyncFrom(false);
+        if (resync) continue; // no marker yet: keep reading
+      } else {
+        if (chunk.length === 0) continue;
+        win.append(chunk);
+        if (live) {
+          const st = streamFeed(mod, h, chunk, false);
+          sealed += mod._yeptris_wasm_stream_sealed(h);
+          if (st !== 0) {
+            live = false;
+            pendingError = true;
+          }
+        }
+      }
+      yield* drain(false);
+      if (done) return;
+    }
+    // the end of the stream: flush the trailing document
+    if (resync) return; // the tail never found a marker: the walk ends
+    if (live) {
+      const st = streamFeed(mod, h, EMPTY_BYTES, true);
+      sealed += mod._yeptris_wasm_stream_sealed(h);
+      if (st !== 0) {
+        live = false;
+        pendingError = true;
+      }
+    }
+    yield* drain(true);
+  } finally {
+    frameClose();
+    mod._yeptris_wasm_stream_close(h);
+    mod._yeptris_wasm_out_free();
+  }
+}
+
+/** eachEvent's core: the recorder's bulk drain per chunk, decoded to
+ * plain event objects (the events() vocabulary, one cursor per
+ * chunk). A parse failure raises YamlError with the engine's
+ * stream-global line/column (the recorder carries status + position).
+ * The recorder's handle closes in the finally — early break included. */
+async function* eachEventCore(mod, chunks) {
+  const h = mod._yeptris_wasm_stream_open(0);
+  if (h < 0) throw failFrom(mod);
+  try {
+    for await (const chunk of chunks) {
+      if (chunk.length === 0) continue;
+      const st = streamFeed(mod, h, chunk, false);
+      yield* drainEvents(mod, h);
+      if (st !== 0) throw failFrom(mod);
+    }
+    const st = streamFeed(mod, h, EMPTY_BYTES, true);
+    yield* drainEvents(mod, h);
+    if (st !== 0) throw failFrom(mod);
+  } finally {
+    mod._yeptris_wasm_stream_close(h);
+    mod._yeptris_wasm_out_free();
+  }
+}
+
+/** One feed's records -> event objects (yielded one by one so a
+ * consumer's early break stops the decode mid-drain). */
+function* drainEvents(mod, h) {
+  const n = mod._yeptris_wasm_stream_count(h);
+  if (n === 0) return;
+  const recs = mod._yeptris_wasm_stream_records(h);
+  const arena = mod._yeptris_wasm_stream_arena(h);
+  yield* decodeEventRecords(mod, n, recs, arena);
+}
+
+/** The no-options ride for the strict async load faces: the framer's
+ * NULL opts (the engine defaults) and the core recorder (the sealing
+ * oracle's resolver never types a document). */
+const NO_EACH_OPTIONS = { kind: -1, maxDepth: 0 };
+
+/** Parse a YAML stream from a stream of chunks and answer EVERY
+ * document as a JavaScript value, in stream order — loadAll's
+ * answer over the async input door. The input is a ReadableStream of
+ * Uint8Array (or string) chunks, any (async) iterable of them, a
+ * single Uint8Array/ArrayBuffer/view, or a string. All-or-nothing
+ * like loadAll: the first failed document raises YamlError (the
+ * failed document's own line/column). The whole stream is never
+ * buffered: the window holds one document at a time (bounded by the
+ * largest document), and a document is yielded as soon as its
+ * boundary is sealed. */
+export async function loadAllAsync(input) {
+  const m = await mod();
+  const out = [];
+  for await (const item of streamWalk(m, streamChunks(input, "loadAllAsync"), NO_EACH_OPTIONS,
+                                      "loadAllAsync")) {
+    if (item.error !== undefined) throw item.error;
+    out.push(item.document);
+  }
+  return out;
+}
+
+/** Parse a YAML stream and answer its FIRST document as a JavaScript
+ * value — load's streaming twin. The stream is RELEASED (cancelled /
+ * returned) the moment the first document's boundary is sealed: a
+ * malformed later document is never read. Same input doors as
+ * loadAllAsync. An empty or comment-only stream answers undefined; a
+ * malformed first document raises YamlError with its line/column. */
+export async function loadAsync(input) {
+  const m = await mod();
+  const walk = streamWalk(m, streamChunks(input, "loadAsync"), NO_EACH_OPTIONS, "loadAsync");
+  for await (const item of walk) {
+    if (item.error !== undefined) throw item.error;
+    return item.document;
+  }
+  return undefined;
+}
+
+/** Parse a YAML stream chunk by chunk and yield EVERY event as it
+ * arrives — events()'s async iterator twin over the recorder's bulk
+ * drain (the same normalized YamlEvent vocabulary, the same
+ * absent-properties-omitted shape). Chunked input is the same input
+ * door loadAllAsync takes. Events arrive as their document seals (the
+ * engine's stepping parses a document at its boundary), so a
+ * single-document stream yields at the end. A malformed stream
+ * raises YamlError with the engine's stream-global line/column at
+ * the failing chunk. Breaking out early frees the recorder. */
+export async function* eachEvent(input) {
+  const m = await mod();
+  streamProbe(m, "eachEvent");
+  yield* eachEventCore(m, streamChunks(input, "eachEvent"));
 }
 
 // ---- the plan face (plan.h; the compiled columnar walk) ----------------
