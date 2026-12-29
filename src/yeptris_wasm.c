@@ -2310,6 +2310,38 @@ int yeptris_wasm_tape_columns(void) {
     return YEPTRIS_OK;
 }
 
+/* The parse that publishes the block (yeptris-ts#97's remainder): the
+ * owned door, then g_tp_info filled for the fresh tape. The strict
+ * route's columns are eager, so yeptris_tape_columns here is the
+ * contract's no-op precondition (and any rec-primary door's
+ * materialize) — after it the host reads the seq and the three column
+ * pointers straight off the heap: no seq crossing at parse, and a
+ * fresh tape's columns() needs no materialize crossing. The seq word is
+ * cleared FIRST and stays 0 on any refusal, so a tape outliving a
+ * failed parse misses the block and falls to the materialization
+ * refusal exactly as before (the dead-tape refusal). An older dist
+ * lacks the export and the host keeps the per-crossing doors (the
+ * capability probe). */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_tape_parse_owned_info(char *data, size_t len) {
+    g_tp_info[0] = 0;
+    int st = yeptris_wasm_tape_parse_owned(data, len);
+    if (st != YEPTRIS_OK) {
+        return st;
+    }
+    if (yeptris_tape_columns(&g_tp) != 0) {
+        capture_plain("tape column materialization failed");
+        g_tp_info[0] = 0;
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    g_tp_info[0] = g_tp_seq;
+    g_tp_info[1] = (uint32_t)g_tp.count;
+    g_tp_info[2] = (uint32_t)(uintptr_t)g_tp.kinds;
+    g_tp_info[3] = (uint32_t)(uintptr_t)g_tp.offs;
+    g_tp_info[4] = (uint32_t)(uintptr_t)g_tp.lens;
+    return YEPTRIS_OK;
+}
+
 EMSCRIPTEN_KEEPALIVE
 const uint8_t *yeptris_wasm_tape_kinds(void) { return g_tp_live ? g_tp.kinds : NULL; }
 

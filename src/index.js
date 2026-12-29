@@ -2235,7 +2235,7 @@ export class JsonTape {
       "yeptris: build tapes with parseJsonTape(), not new JsonTape()");
   }
 
-  static _take(mod, seq, srcLen, srcText) {
+  static _take(mod, seq, srcLen, srcText, infoReady) {
     const t = Object.create(JsonTape.prototype);
     t._mod = mod;
     t._seq = seq; // the shim's retained-tape generation this answer is
@@ -2244,6 +2244,9 @@ export class JsonTape {
     // already decoded, so strings() never decodes it again (undefined
     // on the bytes door: those decode from the heap once)
     t._freed = false;
+    t._infoReady = infoReady === true; // the parse door published this
+    // tape's column block (g_tp_info): _columns reads it straight off
+    // the heap, no crossing
     return t;
   }
 
@@ -2280,13 +2283,31 @@ export class JsonTape {
   _columns(who) {
     this._requireNotFreed(who);
     const m = this._mod;
+    const addr = tapeInfoAddr(m);
+    if (addr !== 0 && this._infoReady) {
+      // the block the parse door published (#97's remainder): the strict
+      // route's columns are eager, so the heap words ARE this tape's
+      // columns -- no crossing. The seq word is the stale guard: a newer
+      // parse (or a refused one, whose seq word is cleared) misses it
+      // and falls to the crossing doors below, which spell the same
+      // refusals in the same order.
+      const u32 = m.HEAPU32;
+      const b = addr >> 2;
+      if (u32[b] === this._seq) {
+        return {
+          count: u32[b + 1],
+          kinds: u32[b + 2],
+          offs: u32[b + 3],
+          lens: u32[b + 4],
+        };
+      }
+    }
     const st = m._yeptris_wasm_tape_columns();
     if (st !== 0) {
       throw new Error(
         `yeptris: tape column materialization failed (status ${st})`);
     }
     const cols = { count: 0, kinds: 0, offs: 0, lens: 0 };
-    const addr = tapeInfoAddr(m);
     if (addr === 0) { // an older dist: the per-word doors, the seq by its own
       this._requireLive(who);
       cols.count = m._yeptris_wasm_tape_count();
@@ -2575,21 +2596,41 @@ function parseJsonTapeCore(mod, json) {
   // the OWNED twin (a dist with #78's shim) retains the host's buffer
   // as the tape's source copy — no second crossing; the copying twin
   // (an older dist) copies it and the host frees. The capability
-  // probe law: never a hard requirement.
-  const owned = typeof mod._yeptris_wasm_tape_parse_owned === "function";
+  // probe law: never a hard requirement. The INFO twin (#97's
+  // remainder) is the owned door that also publishes the column block
+  // g_tp_info: its seq word IS this tape's generation and its pointers
+  // ARE the columns, so the host reads both straight off the heap — no
+  // seq crossing at parse, and columns() needs no materialize crossing.
+  const info = typeof mod._yeptris_wasm_tape_parse_owned_info === "function";
+  const owned =
+    info || typeof mod._yeptris_wasm_tape_parse_owned === "function";
   try {
-    const st = owned
-      ? mod._yeptris_wasm_tape_parse_owned(ptr, len)
-      : mod._yeptris_wasm_tape_parse(ptr, len);
+    const st = info
+      ? mod._yeptris_wasm_tape_parse_owned_info(ptr, len)
+      : owned
+        ? mod._yeptris_wasm_tape_parse_owned(ptr, len)
+        : mod._yeptris_wasm_tape_parse(ptr, len);
     if (st !== 0) {
       throw new YamlError(
         mod.UTF8ToString(mod._yeptris_wasm_last_error()),
         mod._yeptris_wasm_last_error_line(),
         mod._yeptris_wasm_last_error_column());
     }
+    let seq;
+    let ready = false;
+    if (info) {
+      const addr = tapeInfoAddr(mod);
+      if (addr !== 0) {
+        seq = mod.HEAPU32[addr >> 2]; // the word the shim just published
+        ready = true;
+      } else {
+        seq = mod._yeptris_wasm_tape_seq(); // no block export: old crossing
+      }
+    } else {
+      seq = mod._yeptris_wasm_tape_seq();
+    }
     return JsonTape._take(
-      mod, mod._yeptris_wasm_tape_seq(), len,
-      typeof json === "string" ? json : undefined);
+      mod, seq, len, typeof json === "string" ? json : undefined, ready);
   } finally {
     if (!owned) {
       freeCstr(mod, ptr); // the owned twin consumed the buffer
