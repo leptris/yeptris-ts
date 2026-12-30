@@ -17,8 +17,8 @@ on:
 env:
   # The engine source the wasm is built from. PINNED (the pin law: a
   # moving ref: main would silently pick up engine breakage mid-wave).
-  # The v0.6.123 tag — the same pin ci.yml rides (one engine per wave).
-  ENGINE_REF: d54e45c307365da5249aaf114f925fd9cba053fc # the v0.6.123 tag
+  # The v0.6.124 tag — the same pin ci.yml rides (one engine per wave).
+  ENGINE_REF: 9140e6e2666bfcebc4921cfefcd9a6c91308503f # the v0.6.124 tag
 
 jobs:
   publish:
