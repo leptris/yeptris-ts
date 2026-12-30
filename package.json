@@ -1,6 +1,6 @@
 {
   "name": "yeptris",
-  "version": "0.6.122",
+  "version": "0.6.123",
   "description": "YAML for JavaScript at libyeptris speed (WebAssembly, no fallback)",
   "type": "module",
   "main": "src/index.js",
