@@ -20,7 +20,7 @@ env:
   # wave). The streaming faces (#101) need its slice/buffer accessors
   # (yeptris_stream_iter_slice/_buffer): the v0.6.60 pin this lane
   # rode predates them, so the shim's window advance cannot link there.
-  ENGINE_REF: 051a3d5ed1f18ba1d384909e5c30f2006b9182d1 # the v0.6.125 tag
+  ENGINE_REF: 1699c425fffdfdc0c5638de90721513d6bf0f5eb # the v0.6.126 tag
 
 jobs:
   test:
