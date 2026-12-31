@@ -15,10 +15,12 @@
 #include "yeptris/emit.h"
 #include "yeptris/error.h"
 #include "yeptris/events.h"
+#include "yeptris/jmespath.h"
 #include "yeptris/json.h"
 #include "yeptris/parse.h"
 #include "yeptris/plan.h"
 #include "yeptris/tape.h"
+#include "yeptris/toml.h"
 #include "yeptris/validate.h"
 #include "yeptris/version.h"
 
@@ -2789,5 +2791,133 @@ int yeptris_wasm_cbor_dump(const char *data, size_t len, int opts) {
         return YEPTRIS_ERROR_UNSUPPORTED;
     }
     publish_out((char *)out, out_len);
+    return YEPTRIS_OK;
+}
+
+/* ---- the TOML 1.0 face (toml.h; #1950 parse, #1997 emit) ---------------
+ *
+ * Parse: TOML in -> the DOM yeptris_toml_parse builds, out as the
+ * compact JSON render (yw_json) the host materializes with JSON.parse
+ * — the same door loadCbor and json_load use. The representation
+ * ledger rides toml.h: tables -> JSON objects, arrays -> arrays; the
+ * four date/time kinds are tag-STR scalars whose tag text is ignored
+ * in JSON mode and whose source text is emitted quoted (so they arrive
+ * as their verbatim strings); integers are canonical decimal numbers;
+ * non-finite floats have no JSON spelling and ride quoted as their
+ * normalized words ("Infinity" / "-Infinity" / "NaN"). The engine's
+ * TOML diagnostics carry a 1-based line:col on the channel (and spell
+ * the same position in the message; the host strips the duplicate).
+ *
+ * Emit: JSON wire in -> TOML 1.0.0 text out (yeptris_toml_emit). The
+ * feed rides yeptris_parse — JSON is a subset of YAML 1.2 flow, the
+ * dumpCbor route — so the host's JSON.stringify wire types like any
+ * JSON document. The root must be a mapping (a TOML document is a
+ * table); anything with no TOML spelling (a null, an alias, ...)
+ * answers UNSUPPORTED with the engine's why on the channel. */
+
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_toml_parse(const char *data, size_t len) {
+    YeptrisStatus st = YEPTRIS_OK;
+    YeptrisDocument doc = yeptris_toml_parse((const void *)data, len, 0, &st);
+    if (doc == NULL) {
+        capture_error();
+        return (int)st;
+    }
+    size_t out_len = 0;
+    char *out = yw_json(doc, &out_len);
+    yeptris_document_free(doc);
+    if (out == NULL) {
+        capture_plain("serialization failed");
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    publish_out(out, out_len);
+    return YEPTRIS_OK;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_toml_emit(const char *data, size_t len) {
+    YeptrisStatus st = YEPTRIS_OK;
+    YeptrisDocument doc = yeptris_parse(data, len, &st);
+    if (doc == NULL) {
+        capture_error();
+        return (int)st;
+    }
+    char *out = NULL;
+    size_t out_len = 0;
+    YeptrisStatus es = yeptris_toml_emit(doc, &out, &out_len);
+    yeptris_document_free(doc);
+    if (es != YEPTRIS_OK || out == NULL) {
+        capture_error();
+        return (int)(es != YEPTRIS_OK ? es : YEPTRIS_ERROR_INTERNAL);
+    }
+    publish_out(out, out_len);
+    return YEPTRIS_OK;
+}
+
+/* ---- the JMESPath query face (jmespath.h; #1945) -----------------------
+ *
+ * One call: compile the expression, build the data document, evaluate,
+ * serialize the result as compact strict JSON
+ * (yeptris_jmes_result_json), free everything, publish. The data
+ * routes are the ruby face's:
+ *   - strict JSON first (yeptris_parse_json — a strict parse leaves the
+ *     lazy tape the evaluator walks in place, no materialization);
+ *   - otherwise YAML (yeptris_parse; the DOM leg, the FIRST document of
+ *     the stream; an empty stream evaluates the null document);
+ *   - a text neither parses answers the YAML parse's diagnostic.
+ * The result borrows the document (and a strict document borrows the
+ * source span): the JSON render happens before either is freed.
+ *
+ * Statuses pass through verbatim — the five JMESPATH_* classes (the
+ * host maps them to its error classes), PARSE/ENCODING for a bad data
+ * text, ARG, MEMORY, DEPTH — with the position on the channel (compile
+ * diagnostics point at the expression column; evaluation errors carry
+ * none). */
+
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_jmespath_search(const char *expr, size_t elen, const char *data, size_t dlen) {
+    YeptrisStatus st = YEPTRIS_OK;
+    yeptris_jmespath *compiled = yeptris_jmespath_compile(expr, elen, &st);
+    if (compiled == NULL) {
+        capture_error();
+        return (int)st;
+    }
+    YeptrisDocument doc = yeptris_parse_json(data, dlen, &st);
+    if (doc == NULL) {
+        doc = yeptris_parse(data, dlen, &st);
+        if (doc == NULL) {
+            if (st == YEPTRIS_OK) {
+                /* an empty YAML stream (no document): evaluate null
+                 * (YAML.load's answer, the ruby face's law) */
+                doc = yeptris_parse_json("null", 4, &st);
+            }
+            if (doc == NULL) {
+                capture_error();
+                yeptris_jmespath_free(compiled);
+                return (int)st;
+            }
+        }
+    }
+    yeptris_jmes_result *res = NULL;
+    YeptrisStatus rc = yeptris_document_jmespath_eval(doc, compiled, &res);
+    if (rc != YEPTRIS_OK || res == NULL) {
+        capture_error();
+        if (res != NULL) {
+            yeptris_jmes_result_free(res);
+        }
+        yeptris_document_free(doc);
+        yeptris_jmespath_free(compiled);
+        return (int)(rc != YEPTRIS_OK ? rc : YEPTRIS_ERROR_INTERNAL);
+    }
+    size_t out_len = 0;
+    char *out = yeptris_jmes_result_json(res, &out_len);
+    yeptris_jmes_result_free(res);
+    yeptris_document_free(doc);
+    yeptris_jmespath_free(compiled);
+    if (out == NULL) {
+        capture_plain("jmespath result serialization failed");
+        return YEPTRIS_ERROR_MEMORY;
+    }
+    publish_out(out, out_len);
     return YEPTRIS_OK;
 }

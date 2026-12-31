@@ -45,6 +45,9 @@ const yaml = await dump({ name: "yeptris", langs: ["c", "rust"] });
 | `loadCborAll(bytes, options?)` | A CBOR Sequence (RFC 8742): every concatenated data item, in stream order (an empty sequence answers `[]`). Takes the same `strict` option. |
 | `dumpCbor(value, options?)` | One JSON-serializable value (or JSON text) encoded as ONE CBOR data item; answers a fresh `Uint8Array`. Options: `canonical` (DEFAULT true, the ruby/py parity) — RFC 8949 s4.2.1 core deterministic profile: minimal lengths, definite lengths, preferred floats, map keys sorted bytewise on their encoded forms; false keeps insertion order. |
 | `dumpCborAll(values, options?)` | An array of values encoded as a CBOR Sequence: the concatenation of the items (each riding `dumpCbor`'s canonical profile). |
+| `parseToml(text)` | A **TOML 1.0.0** document → a JavaScript value, through the engine's TOML reader (`yeptris_toml_parse`; the wasm twin of ruby `Yeptris::TOML.load`, #106). `text` is a string or UTF-8 bytes. Tables are plain objects, arrays arrays, integers/floats numbers, booleans booleans (TOML has no null); the four date/time kinds stay their verbatim source strings (`"1979-05-27T07:32:00Z"`, …); non-finite floats (`inf`/`-inf`/`nan`) arrive as the strings `"Infinity"`/`"-Infinity"`/`"NaN"`. Malformed input throws `YamlError` with the engine's line/column. |
+| `stringifyToml(value)` | A table value → a TOML 1.0.0 document (`yeptris_toml_emit`, #1997). The root must be an object; nested objects become `[table]` headers, arrays of objects `[[array-of-tables]]` headers, other arrays `[1, 2]`, inline objects `{ a = 1 }`. `null` has no TOML spelling (`YamlError`); `{}` emits `""`. `parseToml(stringifyToml(x))` round-trips. |
+| `searchJmespath(expression, data)` | A **JMESPath** query evaluated by the engine (`yeptris_jmespath_*`; the wasm twin of ruby `Yeptris::JMESPath.search`, #106). `data` is a string of JSON/YAML text (strict JSON first — the lazy-tape route — else YAML, first document; an empty stream is `null`) or any JSON-serializable value (crosses as `JSON.stringify`'s wire). Returns the JSON six kinds as JS values. Errors: `JmespathSyntaxError`, `JmespathUnknownFunctionError`, `JmespathInvalidArityError` (compile), `JmespathInvalidTypeError`, `JmespathInvalidValueError` (evaluation) — each carrying `status`, `line`, `column`. |
 | `version()` | The libyeptris version string. |
 | `wasmModule()` | The cached wasm module instance (diagnostics: heap/memory inspection, the engine's raw exports). |
 | `init()` | Initializes the wasm module (idempotent) — what unlocks the `*Sync` forms. |
@@ -105,7 +108,8 @@ because the FIRST call may initialize the module. After one
 `loadSync`, `loadAllSync`, `loadJSONSync`, `dumpSync`, `eventsSync`,
 `validateSync`, `isValidSync`, `compileSchemaSync`, `compilePlanSync`,
 `parseJsonTapeSync`, `parseJsonTapeColumnsSync`, `loadCborSync`, `loadCborAllSync`, `dumpCborSync`,
-`dumpCborAllSync`, `parseJsonSync`, `serializeJsonSync`, `versionSync` —
+`dumpCborAllSync`, `parseJsonSync`, `serializeJsonSync`, `parseTomlSync`, `stringifyTomlSync`,
+`searchJmespathSync`, `versionSync` —
 same arguments, same answers, no `Promise`. Each `*Sync` form refuses
 to run uninitialized (the lazy import is an async door) and names the
 way out in the error; the `Schema`/`Plan`/`JsonTape` handles' own
@@ -208,6 +212,120 @@ over [1e-9, 1e15), the json gem's digits — `1e23` is
 indent)` — with `indent` a string (written verbatim per depth) or a
 non-negative integer (that many spaces; default two). Options are
 strict: unknown keys, or `indent` without `pretty`, throw `TypeError`.
+
+### TOML (`parseToml` / `stringifyToml`)
+
+The TOML 1.0.0 config-format face — the wasm twin of ruby
+`Yeptris::TOML` (`yeptris_toml_parse` / `yeptris_toml_emit`,
+leptris/yeptris#1950/#1997, #106):
+
+```js
+import { parseToml, stringifyToml } from "yeptris";
+
+await parseToml(`
+title = "yeptris"
+count = 42
+ratio = 1.5
+when = 1979-05-27T07:32:00Z
+
+[server]
+host = "localhost"
+ports = [8080, 8443]
+
+[[users]]
+name = "alice"
+`);
+// { title: 'yeptris', count: 42, ratio: 1.5,
+//   when: '1979-05-27T07:32:00Z',
+//   server: { host: 'localhost', ports: [8080, 8443] },
+//   users: [ { name: 'alice' } ] }
+
+await stringifyToml({ server: { host: "localhost", ports: [8080, 8443] }, users: [{ name: "alice" }] });
+// [server]
+// host = "localhost"
+// ports = [8080, 8443]
+//
+// [[users]]
+// name = "alice"
+```
+
+The parse face builds the same DOM the YAML/JSON faces do and
+materializes through the compact JSON render (the JSON data model):
+
+- tables are plain objects in document order, arrays arrays, strings
+  strings, integers and floats numbers (integers are normalized to
+  canonical decimal — a value past 2^53 rounds to the nearest double
+  exactly as `JSON.parse` reads it), booleans booleans; TOML has no
+  null;
+- the four date/time kinds — offset date-time, local date-time, local
+  date, local time — arrive as their **verbatim source text**:
+  `"1979-05-27T07:32:00Z"`, `"1979-05-27T07:32:00"`, `"1979-05-27"`,
+  `"07:32:00"` (the ruby face's answer; JSON has no date kind);
+- non-finite floats have no JSON spelling: `inf`, `-inf` and `nan`
+  arrive as the strings `"Infinity"`, `"-Infinity"`, `"NaN"` (the
+  JSON face's convention — `load()` spells YAML's `.inf` as `".inf"`).
+
+`parseToml` takes a string or UTF-8 bytes (`Uint8Array`/`Buffer`/
+`ArrayBuffer`/any typed view). Malformed TOML throws `YamlError`
+carrying the engine's 1-based line/column — `a = 1\nb = +01\n` is
+`invalid integer (line 2, column 5)`.
+
+`stringifyToml` accepts a JSON-serializable table value and emits TOML
+1.0.0 through `yeptris_toml_emit`: entries in insertion order, nested
+objects as `[table]` headers, non-empty arrays of objects as
+`[[array-of-tables]]` headers, other arrays single-line `[1, 2]`,
+objects inside arrays as inline tables `{ a = 1 }`. The root must be a
+table; `null` has no TOML spelling (both throw `YamlError`); `{}`
+emits `""`. `parseToml(stringifyToml(x))` round-trips, and a parse of
+emitted text re-emits byte-identically.
+
+### JMESPath (`searchJmespath`)
+
+The JMESPath query face — the wasm twin of ruby `Yeptris::JMESPath`
+(`yeptris_jmespath_*`, leptris/yeptris#1945, #106):
+
+```js
+import { searchJmespath } from "yeptris";
+
+const data = '{"list":[{"a":1,"b":"x"},{"a":4,"b":"y"},{"a":10,"b":"z"}]}';
+await searchJmespath("list[?a > `2`].b", data);   // ['y', 'z']
+await searchJmespath("sort_by(list, &a)[].b", data); // ['x', 'y', 'z']
+await searchJmespath("users[?admin].name", "users:\n- name: alice\n  admin: true\n");
+// ['alice']
+await searchJmespath("ids", { ids: [1, 2, 3] });   // [1, 2, 3]
+```
+
+The expression compiles once and evaluates in one C pass. `data` is
+either:
+
+- a **string** of data TEXT: strict JSON first (the engine's lazy-tape
+  route — no tree), otherwise YAML (the DOM route, YAML 1.2 core
+  typing, the FIRST document of a stream; an empty stream evaluates
+  `null`). A text neither format parses throws `YamlError` with the
+  YAML parse's diagnostic and line/column;
+- any other JSON-serializable **value**: crosses as `JSON.stringify`'s
+  wire (the JSON data model — `toJSON`, `undefined` members and Date
+  semantics stay V8's) and evaluates on the strict-JSON route.
+  `undefined`, functions and symbols have no JSON wire (`TypeError`).
+
+The answer is the JSON six kinds as JavaScript values (objects in
+member order, arrays, strings, numbers, booleans, `null`; a
+non-finite number arrives as the engine's quoted word `".inf"`,
+`"-.inf"` or `".nan"`). Errors mirror the engine's five classes,
+available both as exports and as `JmespathError` subclasses:
+
+| Error | Status (`error.h`) | When |
+| --- | --- | --- |
+| `JmespathSyntaxError` | 12 | lexical or syntax error at compile |
+| `JmespathUnknownFunctionError` | 13 | a function name outside the built-in table |
+| `JmespathInvalidArityError` | 14 | wrong argument count for a built-in |
+| `JmespathInvalidTypeError` | 15 | a function argument's type disagrees with its signature |
+| `JmespathInvalidValueError` | 16 | a semantically invalid value (a slice step of zero) |
+
+Every error carries `#status` and the engine's 1-based `#line` /
+`#column` (compile diagnostics point at the expression column — `foo.`
+is column 5; evaluation errors carry 0/0), and the message spells the
+position once: `syntax error: ... (line 1, column 5)`.
 
 ## Validation
 

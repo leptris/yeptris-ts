@@ -3353,6 +3353,324 @@ export async function dumpCborAll(values, options) {
   return dumpCborAllCore(m, values, parseCborDumpOptions(options, "dumpCborAll"));
 }
 
+// ---- the TOML 1.0 face (toml.h; yeptris-ts#106) --------------------------
+//
+// The wasm twin of the ruby `Yeptris::TOML` face (leptris/yeptris#1950
+// parse, #1997 emit): parse rides yeptris_toml_parse — the engine's
+// TOML 1.0.0 reader builds the same DOM JSON/YAML build — and
+// materializes through the compact JSON render (JSON.parse: load's
+// materialization door); stringify rides yeptris_toml_emit over a
+// document built from JSON.stringify's wire (the dumpCbor route). The
+// engine's toml sources ride every bundle already (build.sh's
+// subsystem globs reach src/yeptris/toml); these doors are the exports.
+//
+// Representation (the toml.h ledger, as JS values):
+//   - tables are plain objects in document order, arrays arrays,
+//     strings strings, booleans booleans; integers and floats are
+//     numbers (TOML parse normalizes integers to canonical decimal;
+//     a value past 2^53 rounds to the nearest double exactly as
+//     JSON.parse reads it);
+//   - the four TOML date/time kinds (offset date-time, local
+//     date-time, local date, local time) are tag-STR scalars in the
+//     DOM; JSON has no date kind, so they arrive as their VERBATIM
+//     source text — the strings "1979-05-27T07:32:00Z",
+//     "1979-05-27T07:32:00", "1979-05-27", "07:32:00" (the ruby
+//     face's answer too);
+//   - non-finite floats have no JSON spelling: TOML's `inf`, `-inf`
+//     and `nan` arrive as the strings "Infinity", "-Infinity", "NaN"
+//     (the JSON face's convention — load() spells YAML's .inf as
+//     ".inf");
+//   - TOML has no null value.
+//
+// Errors throw YamlError carrying the engine's 1-based line/column.
+// The engine's TOML message already ends " at line L, column C", so
+// that suffix is dropped before YamlError appends its own position —
+// one spelling of the position, the class's.
+
+/** The capability probe (the CBOR precedent): the TOML doors ride NEW
+ * exports, so a dist built before the face lacks them — refused loudly
+ * at call time, naming the way out. */
+function tomlProbe(mod, who, fn) {
+  if (typeof mod[fn] !== "function") {
+    throw new Error(
+      `yeptris: ${who} needs a dist rebuilt with build.sh — the loaded ` +
+        "wasm predates the TOML face (stale artifact)");
+  }
+}
+
+/** The TOML failure -> YamlError: strip the engine message's own
+ * " at line L, column C" suffix (YamlError appends its position). */
+function tomlErrorFrom(mod) {
+  const line = mod._yeptris_wasm_last_error_line();
+  const column = mod._yeptris_wasm_last_error_column();
+  const raw = mod.UTF8ToString(mod._yeptris_wasm_last_error());
+  return new YamlError(raw.replace(/ at line \d+, column \d+$/, ""), line, column);
+}
+
+function parseTomlCore(mod, input) {
+  tomlProbe(mod, "parseToml", "_yeptris_wasm_toml_parse");
+  const isStr = typeof input === "string";
+  const [ptr, len, owned] = isStr
+    ? textIn(mod, input)
+    : bytesInTextArena(mod, input, "parseToml", "TOML bytes");
+  try {
+    const st = mod._yeptris_wasm_toml_parse(ptr, len);
+    if (st !== 0) {
+      throw tomlErrorFrom(mod);
+    }
+    return JSON.parse(decodeOut(mod));
+  } finally {
+    freeIn(mod, ptr, owned);
+    mod._yeptris_wasm_out_free(); // idempotent (frees NULL = no-op)
+  }
+}
+
+function stringifyTomlCore(mod, value) {
+  tomlProbe(mod, "stringifyToml", "_yeptris_wasm_toml_emit");
+  const text = JSON.stringify(value);
+  if (text === undefined) {
+    throw new TypeError(
+      "yeptris: stringifyToml needs a JSON-serializable table value — " +
+        "JSON.stringify answered undefined");
+  }
+  const [ptr, len, owned] = textIn(mod, text);
+  try {
+    const st = mod._yeptris_wasm_toml_emit(ptr, len);
+    if (st !== 0) {
+      throw tomlErrorFrom(mod);
+    }
+    return decodeOut(mod);
+  } finally {
+    freeIn(mod, ptr, owned);
+    mod._yeptris_wasm_out_free(); // idempotent (frees NULL = no-op)
+  }
+}
+
+// ---- the JMESPath query face (jmespath.h; yeptris-ts#106) ----------------
+//
+// The wasm twin of the ruby `Yeptris::JMESPath` face
+// (leptris/yeptris#1945): one call compiles the expression (the query
+// module's flat IR), builds the data document, evaluates in ONE C pass
+// and serializes the result as compact strict JSON
+// (yeptris_jmes_result_json), which JSON.parse materializes. The data
+// routes are the ruby face's:
+//
+//   - a STRING is data TEXT: strict JSON first (yeptris_parse_json — a
+//     strict parse leaves the lazy tape the evaluator walks in place,
+//     no tree materialization), otherwise YAML (yeptris_parse; the DOM
+//     leg, the FIRST document of a stream; an empty stream evaluates
+//     null). A text neither format parses throws YamlError carrying
+//     the YAML parse's diagnostic and line/column;
+//   - any other value crosses as JSON.stringify's wire (the JSON data
+//     model: toJSON, `undefined` members, BigInt and cycle semantics
+//     stay V8's) and evaluates on the strict-JSON route. `undefined`
+//     (and a function or symbol) has no JSON wire: TypeError.
+//
+// Errors are the engine's five JMESPath classes, keyed by error.h's
+// appended YeptrisStatus values (ABI, appending-only):
+// JmespathSyntaxError (12), JmespathUnknownFunctionError (13),
+// JmespathInvalidArityError (14), JmespathInvalidTypeError (15),
+// JmespathInvalidValueError (16). Every error carries #status and the
+// 1-based #line/#column (compile diagnostics point at the expression
+// column; evaluation errors carry 0/0). Any other status is a call
+// failure — YamlError with the engine's position (a bad data text, an
+// encoding or memory failure).
+//
+// Results are the JSON six kinds as JS values; non-finite numbers have
+// no JSON spelling and arrive as the engine's quoted words ".inf" /
+// "-.inf" / ".nan" (the JSON emitter's spelling for such a float).
+
+/** The capability probe (the CBOR precedent): the JMESPath door rides a
+ * NEW export, so a dist built before the face lacks it — refused loudly
+ * at call time, naming the way out. */
+function jmespathProbe(mod, who) {
+  if (typeof mod._yeptris_wasm_jmespath_search !== "function") {
+    throw new Error(
+      `yeptris: ${who} needs a dist rebuilt with build.sh — the loaded ` +
+        "wasm predates the JMESPath face (stale artifact)");
+  }
+}
+
+/** The JMESPath query face's base error: the engine's status code plus
+ * the 1-based position the engine reports (compile diagnostics point at
+ * the expression column; 0/0 when none). The five engine classes are
+ * its subclasses. */
+export class JmespathError extends Error {
+  constructor(message, status, line, column) {
+    super(line ? `${message} (line ${line}, column ${column})` : message);
+    this.name = "JmespathError";
+    this.status = status;
+    this.line = line;
+    this.column = column;
+  }
+}
+
+/** A lexical or syntax error at compile (status 12,
+ * YEPTRIS_ERROR_JMESPATH_SYNTAX). */
+export class JmespathSyntaxError extends JmespathError {
+  constructor(message, status, line, column) {
+    super(message, status, line, column);
+    this.name = "JmespathSyntaxError";
+  }
+}
+
+/** A function name outside the built-in table (status 13,
+ * YEPTRIS_ERROR_JMESPATH_UNKNOWN_FUNCTION). */
+export class JmespathUnknownFunctionError extends JmespathError {
+  constructor(message, status, line, column) {
+    super(message, status, line, column);
+    this.name = "JmespathUnknownFunctionError";
+  }
+}
+
+/** A wrong argument count for a built-in (status 14,
+ * YEPTRIS_ERROR_JMESPATH_ARITY). */
+export class JmespathInvalidArityError extends JmespathError {
+  constructor(message, status, line, column) {
+    super(message, status, line, column);
+    this.name = "JmespathInvalidArityError";
+  }
+}
+
+/** A function argument's type disagrees with its signature (status 15,
+ * YEPTRIS_ERROR_JMESPATH_TYPE). */
+export class JmespathInvalidTypeError extends JmespathError {
+  constructor(message, status, line, column) {
+    super(message, status, line, column);
+    this.name = "JmespathInvalidTypeError";
+  }
+}
+
+/** A semantically invalid value — a slice step of zero (status 16,
+ * YEPTRIS_ERROR_JMESPATH_VALUE). */
+export class JmespathInvalidValueError extends JmespathError {
+  constructor(message, status, line, column) {
+    super(message, status, line, column);
+    this.name = "JmespathInvalidValueError";
+  }
+}
+
+// error.h's appended YeptrisStatus values -> the error class (the ruby
+// ERROR_CLASSES table; ABI-pinned, appending-only).
+const JMESPATH_ERROR_CLASSES = {
+  12: JmespathSyntaxError,
+  13: JmespathUnknownFunctionError,
+  14: JmespathInvalidArityError,
+  15: JmespathInvalidTypeError,
+  16: JmespathInvalidValueError,
+};
+
+function jmespathErrorFrom(mod, status) {
+  const Ctor = JMESPATH_ERROR_CLASSES[status];
+  if (Ctor === undefined) {
+    return failFrom(mod); // a parse/encoding/memory failure: YamlError
+  }
+  return new Ctor(
+    mod.UTF8ToString(mod._yeptris_wasm_last_error()),
+    status,
+    mod._yeptris_wasm_last_error_line(),
+    mod._yeptris_wasm_last_error_column());
+}
+
+function searchJmespathCore(mod, expr, data) {
+  jmespathProbe(mod, "searchJmespath");
+  if (typeof expr !== "string") {
+    throw new TypeError(
+      `yeptris: searchJmespath expression must be a string — got ${typeof expr}`);
+  }
+  let text;
+  if (typeof data === "string") {
+    text = data;
+  } else {
+    text = JSON.stringify(data);
+    if (text === undefined) {
+      throw new TypeError(
+        "yeptris: searchJmespath data must be a string of JSON/YAML text or a " +
+          "JSON-serializable value — JSON.stringify answered undefined");
+    }
+  }
+  // the expression crosses through the malloc door (a second small input
+  // would alias the text arena's one span); the data text rides textIn
+  const [eptr, elen] = cstr(mod, expr);
+  try {
+    const [dptr, dlen, downed] = textIn(mod, text);
+    try {
+      const st = mod._yeptris_wasm_jmespath_search(eptr, elen, dptr, dlen);
+      if (st !== 0) {
+        throw jmespathErrorFrom(mod, st);
+      }
+      return JSON.parse(decodeOut(mod));
+    } finally {
+      freeIn(mod, dptr, downed);
+      mod._yeptris_wasm_out_free(); // idempotent (frees NULL = no-op)
+    }
+  } finally {
+    freeCstr(mod, eptr);
+  }
+}
+
+/** Parse a TOML 1.0.0 document into a JavaScript value — the engine's
+ * TOML face (`yeptris_toml_parse`; the ruby `Yeptris::TOML.load` twin,
+ * #106). `text` is a string or UTF-8 bytes (Uint8Array, ArrayBuffer,
+ * any typed array / DataView view). The answer is the JSON data model:
+ * tables are plain objects in document order, arrays arrays, strings
+ * strings, integers and floats numbers, booleans booleans (TOML has no
+ * null). The four TOML date/time kinds arrive as their VERBATIM source
+ * text ("1979-05-27T07:32:00Z", "1979-05-27T07:32:00", "1979-05-27",
+ * "07:32:00") — JSON has no date kind. Non-finite floats (inf / -inf /
+ * nan) arrive as the strings "Infinity" / "-Infinity" / "NaN" — JSON
+ * has no non-finite number (the JSON face's convention). Throws
+ * YamlError carrying the engine's 1-based line/column on malformed
+ * TOML (or an encoding/depth failure). */
+export function parseToml(text) {
+  return asyncDoor(parseTomlCore, text);
+}
+
+/** Emit a table value as a TOML 1.0.0 document — the engine's TOML
+ * emit face (`yeptris_toml_emit`; #1997, #106). `value` is a
+ * JSON-serializable object (the document root MUST be a table —
+ * strings, numbers, arrays and booleans as the root throw YamlError):
+ * entries in insertion order, nested objects as `[table]` headers,
+ * non-empty arrays whose elements are all objects as
+ * `[[array-of-tables]]` headers, other arrays single-line `[1, 2]`,
+ * objects inside arrays as inline tables. Null has no TOML spelling (a
+ * null anywhere throws YamlError, as does a duplicate key); date/times
+ * are plain strings here (the parse face's answer is the verbatim
+ * text). An empty object emits the empty document (""). Throws
+ * TypeError when JSON.stringify answers undefined (undefined, a
+ * function, a symbol) and YamlError on anything the emitter cannot
+ * spell. */
+export function stringifyToml(value) {
+  return asyncDoor(stringifyTomlCore, value);
+}
+
+/** Evaluate a JMESPath expression over JSON/YAML text or a JavaScript
+ * value — the engine's JMESPath query face (`yeptris_jmespath_*`; the
+ * ruby `Yeptris::JMESPath.search` twin, #106). `expression` is the
+ * JMESPath source; `data` is either:
+ *
+ *   - a STRING of data TEXT: strict JSON first (the engine's lazy-tape
+ *     route), otherwise YAML (the DOM route, YAML 1.2 core typing, the
+ *     FIRST document of a stream; an empty stream evaluates null). A
+ *     text neither format parses throws YamlError with the YAML parse's
+ *     line/column;
+ *   - any other JSON-serializable value: crosses as JSON.stringify's
+ *     wire (the JSON data model — toJSON, `undefined` members and Date
+ *     semantics stay V8's) and evaluates on the strict-JSON route.
+ *
+ * The answer is the JSON six kinds as JS values (objects in member
+ * order, arrays, strings, numbers, booleans, null; a non-finite number
+ * arrives as the engine's quoted word ".inf" / "-.inf" / ".nan").
+ * Errors: JmespathSyntaxError, JmespathUnknownFunctionError,
+ * JmespathInvalidArityError (compile), JmespathInvalidTypeError and
+ * JmespathInvalidValueError (evaluation) — each carrying #status and
+ * the engine's 1-based #line/#column (compile diagnostics point at the
+ * expression column). A bad data text or an unspellable value throws
+ * YamlError / TypeError. */
+export function searchJmespath(expression, data) {
+  return asyncDoor(searchJmespathCore, expression, data);
+}
+
 /** Parse YAML text and return the document as a JavaScript value
  * (the engine's canonical JSON, JSON.parse'd). Throws YamlError with
  * line/column on malformed input. A multi-document stream answers
@@ -3626,6 +3944,24 @@ export function dumpCborAllSync(values, options) {
     requireMod("dumpCborAllSync"),
     values,
     parseCborDumpOptions(options, "dumpCborAllSync"));
+}
+
+/** parseToml's Sync twin (string or UTF-8 bytes input). Throws unless
+ * the module is initialized. */
+export function parseTomlSync(text) {
+  return parseTomlCore(requireMod("parseTomlSync"), text);
+}
+
+/** stringifyToml's Sync twin. Throws unless the module is
+ * initialized. */
+export function stringifyTomlSync(value) {
+  return stringifyTomlCore(requireMod("stringifyTomlSync"), value);
+}
+
+/** searchJmespath's Sync twin. Throws unless the module is
+ * initialized. */
+export function searchJmespathSync(expression, data) {
+  return searchJmespathCore(requireMod("searchJmespathSync"), expression, data);
 }
 
 /** version's Sync twin. Throws unless the module is initialized. */
