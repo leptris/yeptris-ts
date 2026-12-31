@@ -308,6 +308,85 @@ export declare function dumpCborAll(
   options?: CborDumpOptions,
 ): Promise<Uint8Array>;
 
+// ---- the TOML 1.0 face (toml.h; #106) ------------------------------------
+
+/** Parse a TOML 1.0.0 document into a JavaScript value — the engine's
+ * TOML face (`yeptris_toml_parse`; ruby `Yeptris::TOML.load` parity).
+ * `text` is a string or UTF-8 bytes (Uint8Array/ArrayBuffer/any typed
+ * array or DataView view). The answer is the JSON data model: tables
+ * are plain objects in document order, arrays arrays, strings strings,
+ * integers and floats numbers, booleans booleans (TOML has no null).
+ * The four TOML date/time kinds arrive as their VERBATIM source text —
+ * the strings "1979-05-27T07:32:00Z" (offset date-time),
+ * "1979-05-27T07:32:00" (local date-time), "1979-05-27" (local date),
+ * "07:32:00" (local time). Non-finite floats (inf / -inf / nan) arrive
+ * as the strings "Infinity" / "-Infinity" / "NaN" (JSON has no
+ * non-finite number). Throws YamlError carrying the engine's 1-based
+ * line/column on malformed TOML (or an encoding/depth failure). */
+export declare function parseToml(text: string | Bytes): Promise<unknown>;
+
+/** Emit a table value as a TOML 1.0.0 document — the engine's TOML
+ * emit face (`yeptris_toml_emit`, #1997). `value` is a JSON-serializable
+ * object; the root MUST be a table (anything else throws YamlError).
+ * Entries keep insertion order: nested objects become `[table]`
+ * headers, non-empty arrays of objects `[[array-of-tables]]` headers,
+ * other arrays single-line `[1, 2]`, objects inside arrays inline
+ * tables `{ a = 1 }`. Null has no TOML spelling (throws YamlError, as
+ * does a duplicate key); an empty object emits "". Throws TypeError
+ * when JSON.stringify answers undefined (undefined, a function, a
+ * symbol). */
+export declare function stringifyToml(value: unknown): Promise<string>;
+
+/** The JMESPath query face's base error: the engine's status code plus
+ * the 1-based position the engine reports (compile diagnostics point at
+ * the expression column; 0/0 when none). The five engine classes are
+ * its subclasses. */
+export declare class JmespathError extends Error {
+  status: number;
+  line: number;
+  column: number;
+}
+
+/** A lexical or syntax error at compile (status 12). */
+export declare class JmespathSyntaxError extends JmespathError {}
+
+/** A function name outside the built-in table (status 13). */
+export declare class JmespathUnknownFunctionError extends JmespathError {}
+
+/** A wrong argument count for a built-in (status 14). */
+export declare class JmespathInvalidArityError extends JmespathError {}
+
+/** A function argument's type disagrees with its signature (status 15). */
+export declare class JmespathInvalidTypeError extends JmespathError {}
+
+/** A semantically invalid value — a slice step of zero (status 16). */
+export declare class JmespathInvalidValueError extends JmespathError {}
+
+/** Evaluate a JMESPath expression over JSON/YAML text or a JavaScript
+ * value — the engine's JMESPath query face (`yeptris_jmespath_*`; ruby
+ * `Yeptris::JMESPath.search` parity). The expression compiles once and
+ * evaluates in one C pass.
+ *
+ * `data` is either a STRING of data TEXT — strict JSON first (the
+ * lazy-tape route), otherwise YAML (the DOM route, YAML 1.2 core
+ * typing, the FIRST document of a stream; an empty stream evaluates
+ * null); a text neither format parses throws YamlError with the YAML
+ * parse's line/column — or any other JSON-serializable value, which
+ * crosses as JSON.stringify's wire (the JSON data model; `undefined`
+ * throws TypeError).
+ *
+ * The answer is the JSON six kinds as JS values (objects in member
+ * order, arrays, strings, numbers, booleans, null; a non-finite number
+ * arrives as the engine's quoted word ".inf" / "-.inf" / ".nan").
+ * Errors: JmespathSyntaxError, JmespathUnknownFunctionError and
+ * JmespathInvalidArityError at compile; JmespathInvalidTypeError and
+ * JmespathInvalidValueError at evaluation — each carrying #status and
+ * the engine's 1-based #line/#column. */
+export declare function searchJmespath(
+  expression: string,
+  data: string | unknown,
+): Promise<unknown>;
+
 /** Validate a YAML stream, answering the WHOLE report: every
  * diagnostic, in engine order ([] when valid). Without options the
  * core-family walk runs. Throws YamlError when the stream does not
@@ -703,6 +782,21 @@ export declare function dumpCborAllSync(
   values: unknown[],
   options?: CborDumpOptions,
 ): Uint8Array;
+
+/** parseToml's Sync twin (string or UTF-8 bytes input). Throws unless
+ * the module is initialized. */
+export declare function parseTomlSync(text: string | Bytes): unknown;
+
+/** stringifyToml's Sync twin. Throws unless the module is
+ * initialized. */
+export declare function stringifyTomlSync(value: unknown): string;
+
+/** searchJmespath's Sync twin. Throws unless the module is
+ * initialized. */
+export declare function searchJmespathSync(
+  expression: string,
+  data: string | unknown,
+): unknown;
 
 /** eachDocument's Sync twin: a sync generator over an initialized
  * module (await init() first). Throws unless the module is

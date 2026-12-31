@@ -3510,3 +3510,536 @@ test("json door: the wasm bundle budget holds", async () => {
   const size = readFileSync(new URL("../dist/yeptris.wasm", import.meta.url)).length;
   assert.ok(size < 1024 * 1024, `wasm bundle ${size} bytes exceeds the 1 MiB budget`);
 });
+
+// ---- the TOML 1.0 face (toml.h; yeptris-ts#106) -------------------------
+//
+// The engine's TOML 1.0.0 reader/writer (leptris/yeptris#1950 parse,
+// #1997 emit), the wasm twin of ruby `Yeptris::TOML`. The value vectors
+// are the ruby face's (live engine probes on v0.6.12x). The face is
+// capability-probed so a wasm build predating the exports skips
+// cleanly (the CBOR precedent).
+
+const TOML_OK = await (async () => {
+  const { wasmModule } = await import("../src/index.js");
+  try {
+    const m = await wasmModule();
+    return typeof m._yeptris_wasm_toml_parse === "function" &&
+      typeof m._yeptris_wasm_toml_emit === "function";
+  } catch {
+    return false; // no buildable dist: every other test fails already
+  }
+})();
+const TOML_SKIP = !TOML_OK &&
+  "the loaded wasm predates the TOML face (capability probe — rebuild with build.sh)";
+
+/** The TOML refusal shape: a YamlError carrying the engine's 1-based
+ * line/column on the object, ONE "(line L, column C)" suffix in the
+ * message — the engine's own " at line L, column C" suffix is dropped,
+ * never doubled. */
+function isTomlError(e) {
+  assert.equal(e.name, "YamlError", `wanted YamlError, got ${e.name}: ${e}`);
+  assert.ok(Number.isInteger(e.line) && e.line >= 1, `line ${e.line}: ${e}`);
+  assert.ok(Number.isInteger(e.column) && e.column >= 1, `column ${e.column}: ${e}`);
+  assert.match(e.message, /\(line \d+, column \d+\)$/, e.message);
+  assert.ok(!/ at line \d+, column \d+ \(line/.test(e.message),
+    `the engine's own position suffix is dropped: ${e.message}`);
+  return true;
+}
+
+test("toml: loads the value kinds into JavaScript values", { skip: TOML_SKIP },
+  async () => {
+    const { parseToml } = await import("../src/index.js");
+    const src = [
+      'title = "yeptris"',
+      "count = 42",
+      "ratio = 1.5",
+      "enabled = true",
+      "disabled = false",
+      "literal = 'C:\\Users\\raw'",
+      'escaped = "tab\\there \\"quoted\\""',
+    ].join("\n") + "\n";
+    assert.deepEqual(await parseToml(src), {
+      title: "yeptris",
+      count: 42,
+      ratio: 1.5,
+      enabled: true,
+      disabled: false,
+      literal: "C:\\Users\\raw",
+      escaped: 'tab\there "quoted"',
+    });
+  });
+
+test("toml: normalizes integers and floats (bases, underscores, non-finite words)",
+  { skip: TOML_SKIP }, async () => {
+    const { parseToml } = await import("../src/index.js");
+    const v = await parseToml([
+      "hex = 0xDEADBEEF",
+      "oct = 0o755",
+      "bin = 0b1010",
+      "underscores = 1_000_000",
+      "neg = -17",
+      "float = 6.626e-34",
+      "inf = inf",
+      "ninf = -inf",
+      "nan = nan",
+    ].join("\n") + "\n");
+    assert.equal(v.hex, 0xdeadbeef);
+    assert.equal(v.oct, 0o755);
+    assert.equal(v.bin, 0b1010);
+    assert.equal(v.underscores, 1000000);
+    assert.equal(v.neg, -17);
+    assert.equal(v.float, 6.626e-34);
+    // JSON has no non-finite number: the engine's words ride as strings
+    // (the JSON face's convention — load() spells YAML's .inf as ".inf")
+    assert.equal(v.inf, "Infinity");
+    assert.equal(v.ninf, "-Infinity");
+    assert.equal(v.nan, "NaN");
+  });
+
+test("toml: decodes multiline strings (fence newline trimmed)", { skip: TOML_SKIP },
+  async () => {
+    const { parseToml } = await import("../src/index.js");
+    assert.deepEqual(
+      await parseToml('a = """\nline1\nline2"""\nb = \'\'\'\nline1\nline2\'\'\'\n'),
+      { a: "line1\nline2", b: "line1\nline2" });
+  });
+
+test("toml: loads tables, dotted keys, arrays, inline tables and arrays of tables",
+  { skip: TOML_SKIP }, async () => {
+    const { parseToml } = await import("../src/index.js");
+    const src = [
+      "[server]",
+      'host = "localhost"',
+      "ports = [8080, 8443]",
+      "[server.tls]",
+      "enabled = true",
+      'inline = { a = 1, b = "two" }',
+      'dotted.key = "v"',
+      "[[users]]",
+      'name = "alice"',
+      "[[users]]",
+      'name = "bob"',
+    ].join("\n") + "\n";
+    assert.deepEqual(await parseToml(src), {
+      server: {
+        host: "localhost",
+        ports: [8080, 8443],
+        tls: { enabled: true, inline: { a: 1, b: "two" }, dotted: { key: "v" } },
+      },
+      users: [{ name: "alice" }, { name: "bob" }],
+    });
+  });
+
+test("toml: keeps the four date/time kinds as their verbatim source strings",
+  { skip: TOML_SKIP }, async () => {
+    const { parseToml } = await import("../src/index.js");
+    const v = await parseToml([
+      "ld = 1979-05-27",
+      "lt = 07:32:00",
+      "ldt = 1979-05-27T07:32:00",
+      "odt = 1979-05-27T07:32:00Z",
+    ].join("\n") + "\n");
+    assert.deepEqual(v, {
+      ld: "1979-05-27",
+      lt: "07:32:00",
+      ldt: "1979-05-27T07:32:00",
+      odt: "1979-05-27T07:32:00Z",
+    });
+  });
+
+test("toml: keeps a quoted << key literal (no YAML merge semantics)",
+  { skip: TOML_SKIP }, async () => {
+    const { parseToml } = await import("../src/index.js");
+    assert.deepEqual(await parseToml('"<<" = { x = 1 }\n'), { "<<": { x: 1 } });
+  });
+
+test("toml: loads an empty document as an empty object", { skip: TOML_SKIP },
+  async () => {
+    const { parseToml } = await import("../src/index.js");
+    assert.deepEqual(await parseToml(""), {});
+    assert.deepEqual(await parseToml("# just a comment\n"), {});
+  });
+
+test("toml: bytes input answers the string door; other inputs refuse with TypeError",
+  { skip: TOML_SKIP }, async () => {
+    const { parseToml } = await import("../src/index.js");
+    const enc = new TextEncoder();
+    assert.deepEqual(await parseToml(enc.encode("a = 1\n")), { a: 1 });
+    assert.deepEqual(await parseToml(Buffer.from("a = 1\n")), { a: 1 });
+    assert.deepEqual(await parseToml(enc.encode("a = 1\n").buffer), { a: 1 });
+    await assert.rejects(() => parseToml(42), TypeError);
+    await assert.rejects(() => parseToml({ a: 1 }), TypeError);
+    // the encoding failure carries the engine's line:column
+    const bad = new Uint8Array([...enc.encode('a = "'), 0xff, ...enc.encode('"\n')]);
+    await assert.rejects(() => parseToml(bad), (e) => {
+      isTomlError(e);
+      assert.equal(e.line, 1);
+      assert.equal(e.column, 6);
+      return true;
+    });
+  });
+
+test("toml: malformed input throws YamlError with the engine's line:column",
+  { skip: TOML_SKIP }, async () => {
+    const { parseToml } = await import("../src/index.js");
+    await assert.rejects(() => parseToml("a = 1\nb = +01\n"), (e) => {
+      isTomlError(e);
+      assert.match(e.message, /invalid integer/);
+      assert.equal(e.line, 2);
+      assert.equal(e.column, 5);
+      return true;
+    });
+    const cases = {
+      "a = [1, 2\n": ["unterminated array", 2, 1],
+      "not toml": ["expected '=' after key", 1, 5],
+      "[a]\n[a]\n": ["table already defined", 2, 4],
+      "a = 1\na = 2\n": ["duplicate key", 2, 5],
+      "a = 1979-02-29\n": ["invalid date day", 1, 5],
+      "a.b = 1\n[a]\n": ["table already defined", 2, 4],
+    };
+    for (const [src, [detail, line, col]] of Object.entries(cases)) {
+      await assert.rejects(() => parseToml(src), (e) => {
+        isTomlError(e);
+        assert.ok(e.message.includes(detail), `${JSON.stringify(src)}: ${e.message}`);
+        assert.equal(e.line, line, JSON.stringify(src));
+        assert.equal(e.column, col, JSON.stringify(src));
+        return true;
+      });
+    }
+  });
+
+test("toml: stringifyToml emits TOML 1.0.0 and parseToml round-trips", { skip: TOML_SKIP },
+  async () => {
+    const { parseToml, stringifyToml } = await import("../src/index.js");
+    // an empty table is the empty document
+    assert.equal(await stringifyToml({}), "");
+    assert.deepEqual(await parseToml(await stringifyToml({})), {});
+    const doc = {
+      title: "yeptris",
+      count: 42,
+      ratio: 1.5,
+      ok: true,
+      note: "tab\there",
+      plain: "C:\\Users\\raw",
+      list: [1, 2, "three"],
+      server: { host: "localhost", ports: [8080, 8443], tls: { enabled: true } },
+      users: [{ name: "alice", admin: true }, { name: "bob", admin: false }],
+    };
+    const text = await stringifyToml(doc);
+    assert.match(text, /^title = "yeptris"\n/);
+    assert.match(text, /count = 42\n/);
+    assert.match(text, /ratio = 1\.5\n/);
+    assert.match(text, /ok = true\n/);
+    assert.ok(text.includes("[server]\n"), text);
+    assert.ok(text.includes("[server.tls]\n"), text);
+    assert.ok(text.includes("[[users]]\n"), text);
+    assert.ok(!text.includes("list = [1, 2, three]"), "strings in arrays quote");
+    assert.ok(text.includes('list = [1, 2, "three"]'), text);
+    assert.deepEqual(await parseToml(text), doc);
+    // TOML parse normalizes, emit writes the normalized form: the round
+    // trip is byte-stable
+    assert.equal(await stringifyToml(await parseToml(text)), text);
+  });
+
+test("toml: stringifyToml refuses non-tables, null and undefined", { skip: TOML_SKIP },
+  async () => {
+    const { stringifyToml } = await import("../src/index.js");
+    for (const bad of [[1, 2], "x", 42, true]) {
+      await assert.rejects(() => stringifyToml(bad), (e) => {
+        assert.equal(e.name, "YamlError");
+        assert.match(e.message, /root must be a table/);
+        return true;
+      });
+    }
+    await assert.rejects(() => stringifyToml({ a: null }), (e) => e.name === "YamlError");
+    await assert.rejects(() => stringifyToml({ a: [1, null] }), (e) => e.name === "YamlError");
+    await assert.rejects(() => stringifyToml(undefined), TypeError);
+    await assert.rejects(() => stringifyToml(() => 1), TypeError);
+  });
+
+test("toml: the Sync twins, the capability probe and the out buffer", { skip: TOML_SKIP },
+  async () => {
+    const I = await import("../src/index.js");
+    await I.init();
+    assert.deepEqual(I.parseTomlSync("a = 1\n"), { a: 1 });
+    assert.deepEqual(I.parseTomlSync(new TextEncoder().encode("a = 1\n")), { a: 1 });
+    assert.equal(I.stringifyTomlSync({ a: 1 }), "a = 1\n");
+    assert.throws(() => I.parseTomlSync("a = 1\nb = +01\n"), isTomlError);
+    assert.throws(() => I.stringifyTomlSync({ a: null }), (e) => e.name === "YamlError");
+    const m = await I.wasmModule();
+    await I.parseToml("a = 1\n");
+    assert.equal(m._yeptris_wasm_out(), 0, "out not freed after parseToml");
+    await assert.rejects(() => I.parseToml("a = +01\n"));
+    assert.equal(m._yeptris_wasm_out(), 0, "out not freed after a failed parseToml");
+    await I.stringifyToml({ a: [1, 2] });
+    assert.equal(m._yeptris_wasm_out(), 0, "out not freed after stringifyToml");
+    await assert.rejects(() => I.stringifyToml({ a: null }));
+    assert.equal(m._yeptris_wasm_out(), 0, "out not freed after a failed stringifyToml");
+    // a stale dist (no TOML export) is refused by name
+    const realParse = m._yeptris_wasm_toml_parse;
+    const realEmit = m._yeptris_wasm_toml_emit;
+    m._yeptris_wasm_toml_parse = undefined;
+    try {
+      await assert.rejects(() => I.parseToml("a = 1\n"), /TOML face \(stale artifact\)/);
+      assert.throws(() => I.parseTomlSync("a = 1\n"), /TOML face \(stale artifact\)/);
+    } finally {
+      m._yeptris_wasm_toml_parse = realParse;
+    }
+    m._yeptris_wasm_toml_emit = undefined;
+    try {
+      await assert.rejects(() => I.stringifyToml({ a: 1 }), /TOML face \(stale artifact\)/);
+    } finally {
+      m._yeptris_wasm_toml_emit = realEmit;
+    }
+    assert.deepEqual(await I.parseToml("a = 1\n"), { a: 1 });
+    // a FRESH module instance refuses the Sync posture by name
+    const fresh = await import("../src/index.js?toml-uninitialized");
+    assert.throws(() => fresh.parseTomlSync("a = 1\n"), /await init\(\) first/);
+    assert.throws(() => fresh.stringifyTomlSync({}), /await init\(\) first/);
+  });
+
+// ---- the JMESPath query face (jmespath.h; yeptris-ts#106) ---------------
+//
+// The engine's JMESPath evaluator (leptris/yeptris#1945), the wasm
+// twin of ruby `Yeptris::JMESPath`. The vectors are the ruby face's
+// (live engine probes on v0.6.12x); capability-probed like CBOR.
+
+const JMES_OK = await (async () => {
+  const { wasmModule } = await import("../src/index.js");
+  try {
+    const m = await wasmModule();
+    return typeof m._yeptris_wasm_jmespath_search === "function";
+  } catch {
+    return false; // no buildable dist: every other test fails already
+  }
+})();
+const JMES_SKIP = !JMES_OK &&
+  "the loaded wasm predates the JMESPath face (capability probe — rebuild with build.sh)";
+
+const JMES_JSON =
+  '{"foo":{"bar":[1,2,3],"baz":"qux"},' +
+  '"list":[{"a":1,"b":"x"},{"a":4,"b":"y"},{"a":10,"b":"z"}],' +
+  '"n":-3,"f":1.5,"s":"héllo","t":true,"z":null}';
+
+test("jmespath: evaluates field paths, projections, filters and pipes over JSON text",
+  { skip: JMES_SKIP }, async () => {
+    const { searchJmespath } = await import("../src/index.js");
+    assert.deepEqual(await searchJmespath("foo.bar", JMES_JSON), [1, 2, 3]);
+    assert.equal(await searchJmespath("foo.bar[0]", JMES_JSON), 1);
+    assert.equal(await searchJmespath("foo.nope", JMES_JSON), null);
+    assert.deepEqual(await searchJmespath("list[*].a", JMES_JSON), [1, 4, 10]);
+    assert.deepEqual(await searchJmespath("list[?a > `2`].b", JMES_JSON), ["y", "z"]);
+    assert.equal(await searchJmespath("list[*].a | [1]", JMES_JSON), 4);
+    assert.deepEqual(await searchJmespath("list[*].{name: b, value: a}", JMES_JSON), [
+      { name: "x", value: 1 },
+      { name: "y", value: 4 },
+      { name: "z", value: 10 },
+    ]);
+    assert.deepEqual(await searchJmespath("sort_by(list, &a)[].b", JMES_JSON), ["x", "y", "z"]);
+  });
+
+test("jmespath: returns the JSON six kinds with exact JS types", { skip: JMES_SKIP },
+  async () => {
+    const { searchJmespath } = await import("../src/index.js");
+    assert.equal(await searchJmespath("n", JMES_JSON), -3);
+    assert.equal(await searchJmespath("f", JMES_JSON), 1.5);
+    assert.equal(await searchJmespath("s", JMES_JSON), "héllo");
+    assert.equal(await searchJmespath("t", JMES_JSON), true);
+    assert.equal(await searchJmespath("z", JMES_JSON), null);
+    assert.equal(await searchJmespath("missing", JMES_JSON), null);
+    assert.ok(Array.isArray(await searchJmespath("foo.bar", JMES_JSON)));
+    assert.equal(typeof (await searchJmespath("foo", JMES_JSON)), "object");
+    // member order is preserved; empty containers load
+    assert.deepEqual(Object.keys(await searchJmespath("@", '{"b":1,"a":2}')), ["b", "a"]);
+    assert.deepEqual(await searchJmespath("e", '{"e":[],"o":{}}'), []);
+    assert.deepEqual(await searchJmespath("o", '{"e":[],"o":{}}'), {});
+  });
+
+test("jmespath: evaluates over YAML text (the DOM route)", { skip: JMES_SKIP },
+  async () => {
+    const { searchJmespath } = await import("../src/index.js");
+    const yaml = [
+      "server:",
+      "  host: localhost",
+      "  ports:",
+      "  - 8080",
+      "  - 8443",
+      "users:",
+      "- name: alice",
+      "  admin: true",
+      "- name: bob",
+      "  admin: false",
+    ].join("\n") + "\n";
+    assert.equal(await searchJmespath("server.host", yaml), "localhost");
+    assert.equal(await searchJmespath("server.ports[1]", yaml), 8443);
+    assert.deepEqual(await searchJmespath("users[?admin].name", yaml), ["alice"]);
+  });
+
+test("jmespath: parses string data as strict JSON first, YAML otherwise",
+  { skip: JMES_SKIP }, async () => {
+    const { searchJmespath } = await import("../src/index.js");
+    assert.equal(await searchJmespath("@", "123"), 123);
+    assert.equal(await searchJmespath("@", '"123"'), "123");
+    assert.equal(await searchJmespath("@", "1e3"), 1000);
+    assert.equal(await searchJmespath("@", "hello"), "hello");
+    assert.deepEqual(await searchJmespath("@", "a: 1\nb: [x, y]\n"), { a: 1, b: ["x", "y"] });
+    // the YAML leg uses the first document of a stream
+    assert.deepEqual(await searchJmespath("@", "a: 1\n---\nb: 2\n"), { a: 1 });
+    // an empty YAML stream evaluates null
+    assert.equal(await searchJmespath("@", ""), null);
+    assert.equal(await searchJmespath("a", ""), null);
+  });
+
+test("jmespath: evaluates a JavaScript value through JSON.stringify's wire",
+  { skip: JMES_SKIP }, async () => {
+    const { searchJmespath } = await import("../src/index.js");
+    const data = { ids: [1, 2, 3], name: "alpha", ok: true, nil: null, sub: { x: 1.5 } };
+    assert.deepEqual(await searchJmespath("ids", data), [1, 2, 3]);
+    assert.equal(await searchJmespath("sub.x", data), 1.5);
+    assert.deepEqual(await searchJmespath("@", data), data);
+    assert.deepEqual(await searchJmespath("@", [1, { a: [true, null] }]), [1, { a: [true, null] }]);
+    // toJSON and undefined members are JSON.stringify's own
+    assert.deepEqual(await searchJmespath("@", { d: new Date(0), u: undefined }),
+      { d: "1970-01-01T00:00:00.000Z" });
+    // values with no JSON wire are refused before the crossing
+    await assert.rejects(() => searchJmespath("a", undefined), TypeError);
+    await assert.rejects(() => searchJmespath("a", () => 1), TypeError);
+    await assert.rejects(() => searchJmespath("a", Symbol("s")), TypeError);
+  });
+
+test("jmespath: non-finite numbers arrive as the engine's quoted words",
+  { skip: JMES_SKIP }, async () => {
+    const { searchJmespath } = await import("../src/index.js");
+    assert.equal(await searchJmespath("a", "a: 1e400\n"), ".inf");
+    assert.equal(await searchJmespath("a", "a: -1e400\n"), "-.inf");
+    assert.equal(await searchJmespath("a", "a: .nan\n"), ".nan");
+  });
+
+test("jmespath: deeply nested results materialize without JS recursion",
+  { skip: JMES_SKIP }, async () => {
+    const { searchJmespath } = await import("../src/index.js");
+    const depth = 200;
+    let v = await searchJmespath("@", "[".repeat(depth) + "1" + "]".repeat(depth));
+    for (let i = 0; i < depth; i++) {
+      v = v[0];
+    }
+    assert.equal(v, 1);
+  });
+
+test("jmespath: the five engine error classes carry status and position",
+  { skip: JMES_SKIP }, async () => {
+    const I = await import("../src/index.js");
+    const { searchJmespath } = I;
+    const check = (Ctor, status) => (e) => {
+      assert.ok(e instanceof Ctor, `wanted ${Ctor.name}, got ${e.constructor.name}: ${e}`);
+      assert.equal(e.status, status);
+      return true;
+    };
+    await assert.rejects(() => searchJmespath("", "{}"), (e) => {
+      check(I.JmespathSyntaxError, 12)(e);
+      assert.equal(e.line, 1);
+      assert.equal(e.column, 1);
+      assert.match(e.message, /syntax error/);
+      return true;
+    });
+    await assert.rejects(() => searchJmespath("foo.", "{}"), (e) => {
+      check(I.JmespathSyntaxError, 12)(e);
+      assert.equal(e.line, 1);
+      assert.equal(e.column, 5);
+      assert.match(e.message, /\(line 1, column 5\)$/);
+      return true;
+    });
+    await assert.rejects(() => searchJmespath("foo[", "{}"), check(I.JmespathSyntaxError, 12));
+    await assert.rejects(() => searchJmespath("unknown_function(`1`)", "{}"), (e) => {
+      check(I.JmespathUnknownFunctionError, 13)(e);
+      assert.match(e.message, /unknown_function/);
+      return true;
+    });
+    await assert.rejects(() => searchJmespath("abs()", "{}"), (e) => {
+      check(I.JmespathInvalidArityError, 14)(e);
+      assert.match(e.message, /invalid-arity/);
+      return true;
+    });
+    await assert.rejects(() => searchJmespath("abs(`1`, `2`)", "{}"),
+      check(I.JmespathInvalidArityError, 14));
+    await assert.rejects(() => searchJmespath("abs(s)", JMES_JSON), (e) => {
+      check(I.JmespathInvalidTypeError, 15)(e);
+      assert.equal(e.line, 0);
+      assert.match(e.message, /invalid-type/);
+      return true;
+    });
+    await assert.rejects(() => searchJmespath("length(n)", JMES_JSON),
+      check(I.JmespathInvalidTypeError, 15));
+    await assert.rejects(() => searchJmespath("foo.bar[8:2:0]", JMES_JSON), (e) => {
+      check(I.JmespathInvalidValueError, 16)(e);
+      assert.match(e.message, /slice step cannot be zero/);
+      return true;
+    });
+    // the class hierarchy: the five are JmespathError subclasses
+    for (const C of [I.JmespathSyntaxError, I.JmespathUnknownFunctionError,
+                     I.JmespathInvalidArityError, I.JmespathInvalidTypeError,
+                     I.JmespathInvalidValueError]) {
+      assert.ok(new C("m", 0, 0, 0) instanceof I.JmespathError, C.name);
+    }
+    // a bad data text is neither JSON nor YAML: the YAML parse's diagnostic
+    await assert.rejects(() => searchJmespath("@", "a: [1\n"), (e) => {
+      assert.equal(e.name, "YamlError");
+      assert.equal(e.line, 2);
+      return true;
+    });
+    // a non-string expression is refused before the crossing
+    await assert.rejects(() => searchJmespath(42, "{}"), TypeError);
+  });
+
+test("jmespath: the Sync twins, the capability probe and the out buffer", { skip: JMES_SKIP },
+  async () => {
+    const I = await import("../src/index.js");
+    await I.init();
+    assert.deepEqual(I.searchJmespathSync("foo.bar", JMES_JSON), [1, 2, 3]);
+    assert.deepEqual(I.searchJmespathSync("ids", { ids: [1, 2] }), [1, 2]);
+    assert.deepEqual(I.searchJmespathSync("@", "a: 1\n"), { a: 1 });
+    assert.throws(() => I.searchJmespathSync("foo.", "{}"), I.JmespathSyntaxError);
+    assert.throws(() => I.searchJmespathSync("abs(s)", JMES_JSON), I.JmespathInvalidTypeError);
+    assert.throws(() => I.searchJmespathSync("@", "a: [1\n"), (e) => e.name === "YamlError");
+    const m = await I.wasmModule();
+    await I.searchJmespath("@", { a: 1 });
+    assert.equal(m._yeptris_wasm_out(), 0, "out not freed after searchJmespath");
+    await assert.rejects(() => I.searchJmespath("foo.", "{}"));
+    assert.equal(m._yeptris_wasm_out(), 0, "out not freed after a compile error");
+    await assert.rejects(() => I.searchJmespath("abs(s)", JMES_JSON));
+    assert.equal(m._yeptris_wasm_out(), 0, "out not freed after an evaluation error");
+    await assert.rejects(() => I.searchJmespath("@", "a: [1\n"));
+    assert.equal(m._yeptris_wasm_out(), 0, "out not freed after a data parse error");
+    // a stale dist (no JMESPath export) is refused by name
+    const real = m._yeptris_wasm_jmespath_search;
+    m._yeptris_wasm_jmespath_search = undefined;
+    try {
+      await assert.rejects(() => I.searchJmespath("@", "{}"),
+        /JMESPath face \(stale artifact\)/);
+      assert.throws(() => I.searchJmespathSync("@", "{}"), /JMESPath face \(stale artifact\)/);
+    } finally {
+      m._yeptris_wasm_jmespath_search = real;
+    }
+    assert.deepEqual(await I.searchJmespath("@", '{"back":true}'), { back: true });
+    // a FRESH module instance refuses the Sync posture by name
+    const fresh = await import("../src/index.js?jmespath-uninitialized");
+    assert.throws(() => fresh.searchJmespathSync("@", "{}"), /await init\(\) first/);
+  });
+
+test("toml+jmespath: the module guard carries the exports", async () => {
+  const { wasmModule } = await import("../src/index.js");
+  const m = await wasmModule();
+  for (const fn of ["_yeptris_wasm_toml_parse", "_yeptris_wasm_toml_emit",
+                    "_yeptris_wasm_jmespath_search"]) {
+    assert.equal(typeof m[fn], "function", `${fn} must be exported`);
+  }
+});
+
+test("toml+jmespath: the wasm bundle budget holds", async () => {
+  // the two faces add the engine's TOML reader/writer and JMESPath
+  // query modules (dead-stripped from every earlier build) plus three
+  // exported wrappers. The 1 MiB line is the shared budget.
+  const { readFileSync } = await import("node:fs");
+  const size = readFileSync(new URL("../dist/yeptris.wasm", import.meta.url)).length;
+  assert.ok(size < 1024 * 1024, `wasm bundle ${size} bytes exceeds the 1 MiB budget`);
+});
