@@ -44,9 +44,18 @@ static void capture_plain(const char *msg) {
     last_error_column = 0;
 }
 
+/* The published answer's (ptr, len) at a fixed address
+ * (yeptris-ts#2013): the host reads both words straight off the heap
+ * instead of paying two crossings (out + out_len) for every text
+ * answer. Republished on every publish_out, cleared on out_free.
+ * wasm32 addresses are 32-bit, so the pointer rides one word. */
+static uint32_t g_out_info[2]; /* ptr, len */
+
 static void publish_out(char *out, size_t out_len) {
     g_out = out;
     g_out_len = out_len;
+    g_out_info[0] = (uint32_t)(uintptr_t)out;
+    g_out_info[1] = (uint32_t)out_len;
 }
 
 /* Every JSON answer this shim publishes is COMPACT (yeptris-ts#86 item
@@ -582,6 +591,26 @@ int yeptris_wasm_json_load(const char *data, size_t len) {
     return YEPTRIS_OK;
 }
 
+/* Strict JSON in -> the strict gate's verdict only (yeptris-ts#2013):
+ * yeptris_parse_json is the one truth (the same call json_load makes),
+ * the document it built is discarded. parseJson materializes the value
+ * with V8's JSON.parse over the caller's own text — the SAME value the
+ * compact render materializes (the engine's render preserves key order
+ * and duplicate-key last-wins and round-trips every number to the same
+ * double), without the render walk, the output buffer or the decode
+ * crossing. Errors are json_load's exactly (the same gate, the same
+ * offset-to-line/column conversion). */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_json_check(const char *data, size_t len) {
+    YeptrisStatus st = YEPTRIS_OK;
+    YeptrisDocument doc = yeptris_parse_json(data, len, &st);
+    if (doc == NULL || st != YEPTRIS_OK) {
+        return yw_json_fail(doc, data, len, st);
+    }
+    yeptris_document_free(doc);
+    return YEPTRIS_OK;
+}
+
 /* JSON wire in -> strict JSON out (serializeJson's leg; the py binding's
  * dumps fast route). The host crosses the value as JSON.stringify's text
  * (V8's own wire — toJSON, undefined and cycle semantics stay native),
@@ -647,8 +676,7 @@ int yeptris_wasm_dump_ex(const char *data, size_t len, int canonical, int best_w
         last_error_column = 0;
         return YEPTRIS_ERROR_MEMORY;
     }
-    g_out = out;
-    g_out_len = out_len;
+    publish_out(out, out_len); /* also publishes the out block */
     return YEPTRIS_OK;
 }
 
@@ -1246,11 +1274,19 @@ const char *yeptris_wasm_out(void) { return g_out; }
 EMSCRIPTEN_KEEPALIVE
 int yeptris_wasm_out_len(void) { return (int)g_out_len; }
 
+/* The out-block address (yeptris-ts#2013): {ptr, len} at a fixed heap
+ * word pair, published by publish_out. An older dist lacks the export
+ * and the host keeps the two per-word doors (the capability probe). */
+EMSCRIPTEN_KEEPALIVE
+const uint32_t *yeptris_wasm_out_info(void) { return g_out_info; }
+
 EMSCRIPTEN_KEEPALIVE
 void yeptris_wasm_out_free(void) {
     yeptris_free(g_out);
     g_out = NULL;
     g_out_len = 0;
+    g_out_info[0] = 0;
+    g_out_info[1] = 0;
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -2203,34 +2239,167 @@ void yeptris_wasm_plan_walk_free(void) { yeptris_wasm_plan_walk_release(); }
 
 static yeptris_json_tape g_tp;
 static char *g_tp_buf;
+static int g_tp_buf_owned; /* g_tp_buf is the host's malloc (owned twin) */
 static unsigned g_tp_seq;
 static int g_tp_live;
 
-EMSCRIPTEN_KEEPALIVE
-int yeptris_wasm_tape_parse(const char *data, size_t len) {
-    if (g_tp_live) { /* defensive: the previous tape was not freed */
+/* The live tape's column block (yeptris-ts#97): the seq, record count
+ * and three column pointers at a fixed address, so the host reads them
+ * straight off the heap. Published after every successful parse (the
+ * strict route's columns are eager — tape.h column-primary — so the
+ * block is valid with no materialize call) and republished by
+ * yeptris_wasm_tape_columns for the lazy record-primary routes and
+ * older hosts (#97's remainder). The seq word is cleared on every
+ * parse start, parse failure and free: a block word of 0 can never
+ * name a live generation (g_tp_seq starts at 1). wasm32 addresses are
+ * 32-bit.
+ *
+ * Words 5 and 6 (yeptris-ts#2013, appended): the packed small-tape
+ * snapshot (pointer, byte length), or 0/0 above the record threshold.
+ * See g_tp_snap below. */
+static uint32_t g_tp_info[7]; /* seq, count, kinds, offs, lens, snap, snap_len */
+
+/* The small-tape snapshot block (yeptris-ts#2013): the strict route's
+ * columns are three separate carves of the tape block, and the host's
+ * columns() answer is ONE backing store in the #97 layout (kinds, then
+ * offs and lens at 4-byte-aligned offsets). Below SNAP_MAX_RECORDS the
+ * shim packs that contiguous layout once at publication (a few hundred
+ * bytes of memcpy), so the host copies ONE heap span natively — a
+ * single slice — instead of running a per-record JS loop, which in a
+ * cold V8 tier priced at ~3 us of the 10 us small-document row. Above
+ * the threshold the host keeps the loop/set() snapshot path (a large
+ * document never pays the pack). */
+#define TAPE_SNAP_MAX_RECORDS 256u
+static uint8_t g_tp_snap[(TAPE_SNAP_MAX_RECORDS + 3u) + 8u * TAPE_SNAP_MAX_RECORDS];
+
+static void tape_publish_info(void) {
+    g_tp_info[0] = g_tp_seq;
+    g_tp_info[1] = (uint32_t)g_tp.count;
+    g_tp_info[2] = (uint32_t)(uintptr_t)g_tp.kinds;
+    g_tp_info[3] = (uint32_t)(uintptr_t)g_tp.offs;
+    g_tp_info[4] = (uint32_t)(uintptr_t)g_tp.lens;
+    g_tp_info[5] = 0;
+    g_tp_info[6] = 0;
+    size_t count = g_tp.count;
+    if (count == 0 || count > TAPE_SNAP_MAX_RECORDS || g_tp.kinds == NULL ||
+        g_tp.offs == NULL || g_tp.lens == NULL) {
+        return;
+    }
+    size_t k_end = (count + 3u) & ~(size_t)3u;
+    memcpy(g_tp_snap, g_tp.kinds, count);
+    memcpy(g_tp_snap + k_end, g_tp.offs, count * sizeof(uint32_t));
+    memcpy(g_tp_snap + k_end + count * sizeof(uint32_t), g_tp.lens,
+           count * sizeof(uint32_t));
+    g_tp_info[5] = (uint32_t)(uintptr_t)g_tp_snap;
+    g_tp_info[6] = (uint32_t)(k_end + 8u * count);
+}
+
+/* Releases the retained source. The owned twin's buffer is the host's
+ * malloc (freed here); the arena twin's is g_tape_in (borrowed — the
+ * arena outlives every tape). */
+static void tape_release_source(void) {
+    if (g_tp_buf_owned) {
+        free(g_tp_buf);
+    }
+    g_tp_buf = NULL;
+    g_tp_buf_owned = 0;
+}
+
+/* Drops any live tape before a new parse (the defensive law: a tape
+ * the host did not free is released here) and clears the column
+ * block so an older tape's generation can never match it. */
+static void tape_reset(void) {
+    if (g_tp_live) {
         yeptris_tape_free(&g_tp);
         g_tp_live = 0;
     }
-    free(g_tp_buf);
-    g_tp_buf = (char *)malloc(len > 0 ? len : 1);
-    if (g_tp_buf == NULL) {
-        g_tp_buf = NULL;
+    tape_release_source();
+    g_tp_info[0] = 0;
+    g_tp_info[5] = 0;
+    g_tp_info[6] = 0;
+}
+
+/* The small-document input arena (yeptris-ts#2013): one module-owned
+ * span the host encodes into directly, so a small parse pays NO
+ * per-call malloc/free crossing and NO source copy — the tape borrows
+ * the arena as its source span and the next parse overwrites it,
+ * staling the previous tape exactly as the owned twin's free did. The
+ * host grows it through yeptris_wasm_tape_input_reserve only when its
+ * cached capacity is short; a document past the host's threshold
+ * keeps the malloc/owned doors, so a large document is never retained
+ * here. */
+static char *g_tape_in;
+static size_t g_tape_in_cap;
+
+EMSCRIPTEN_KEEPALIVE
+char *yeptris_wasm_tape_input_reserve(size_t len) {
+    if (len <= g_tape_in_cap) {
+        return g_tape_in;
+    }
+    size_t cap = g_tape_in_cap != 0 ? g_tape_in_cap : 1024;
+    while (cap < len) {
+        cap *= 2;
+    }
+    char *p = (char *)realloc(g_tape_in, cap);
+    if (p == NULL) {
+        capture_plain("tape input allocation failed");
+        return NULL;
+    }
+    g_tape_in = p;
+    g_tape_in_cap = cap;
+    return g_tape_in;
+}
+
+/* The transient small-document TEXT arena (yeptris-ts#2013): the DOM
+ * faces that take JSON text (parseJson's input, serializeJson's wire,
+ * the load/dump doors) encode into this module-owned span and pass
+ * (ptr, len) straight in — no host malloc/free crossing. Independent
+ * of g_tape_in so a live tape's borrowed source can never be clobbered
+ * by a DOM call. */
+static char *g_text_in;
+static size_t g_text_in_cap;
+
+EMSCRIPTEN_KEEPALIVE
+char *yeptris_wasm_text_input_reserve(size_t len) {
+    if (len <= g_text_in_cap) {
+        return g_text_in;
+    }
+    size_t cap = g_text_in_cap != 0 ? g_text_in_cap : 1024;
+    while (cap < len) {
+        cap *= 2;
+    }
+    char *p = (char *)realloc(g_text_in, cap);
+    if (p == NULL) {
+        capture_plain("text input allocation failed");
+        return NULL;
+    }
+    g_text_in = p;
+    g_text_in_cap = cap;
+    return g_text_in;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_tape_parse(const char *data, size_t len) {
+    tape_reset();
+    char *buf = (char *)malloc(len > 0 ? len : 1);
+    if (buf == NULL) {
         capture_plain("tape allocation failed");
         return YEPTRIS_ERROR_MEMORY;
     }
     if (len > 0) {
-        memcpy(g_tp_buf, data, len);
+        memcpy(buf, data, len);
     }
-    YeptrisStatus st = yeptris_parse_json_tape(g_tp_buf, len, &g_tp);
+    g_tp_buf = buf;
+    g_tp_buf_owned = 1;
+    YeptrisStatus st = yeptris_parse_json_tape(buf, len, &g_tp);
     if (st != YEPTRIS_OK) {
         capture_error();
-        free(g_tp_buf);
-        g_tp_buf = NULL;
+        tape_release_source();
         return (int)st;
     }
     g_tp_live = 1;
     g_tp_seq++;
+    tape_publish_info();
     return YEPTRIS_OK;
 }
 
@@ -2249,12 +2418,9 @@ unsigned yeptris_wasm_tape_seq(void) { return g_tp_seq; }
  * copying twin on an older dist. */
 EMSCRIPTEN_KEEPALIVE
 int yeptris_wasm_tape_parse_owned(char *data, size_t len) {
-    if (g_tp_live) { /* defensive: the previous tape was not freed */
-        yeptris_tape_free(&g_tp);
-        g_tp_live = 0;
-    }
-    free(g_tp_buf);
+    tape_reset();
     g_tp_buf = data;
+    g_tp_buf_owned = 1;
     if (g_tp_buf == NULL) {
         capture_plain("tape allocation failed");
         return YEPTRIS_ERROR_MEMORY;
@@ -2262,35 +2428,60 @@ int yeptris_wasm_tape_parse_owned(char *data, size_t len) {
     YeptrisStatus st = yeptris_parse_json_tape(g_tp_buf, len, &g_tp);
     if (st != YEPTRIS_OK) {
         capture_error();
-        free(g_tp_buf);
-        g_tp_buf = NULL;
+        tape_release_source();
         return (int)st;
     }
     g_tp_live = 1;
     g_tp_seq++;
+    tape_publish_info();
+    return YEPTRIS_OK;
+}
+
+/* The ARENA twin (yeptris-ts#2013): the input already sits in the
+ * module's own g_tape_in span (yeptris_wasm_tape_input_reserve's
+ * answer, encoded by the host in place) and the tape BORROWS it as
+ * its source span — no malloc, no copy, ONE crossing for the whole
+ * parse. The info block is published on success, so the host's seq
+ * read and columns() need no crossings at all. */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_tape_parse_in(size_t len) {
+    if (g_tape_in == NULL || len > g_tape_in_cap) {
+        tape_reset();
+        capture_plain("tape input arena was not reserved");
+        return YEPTRIS_ERROR_ARG;
+    }
+    tape_reset();
+    g_tp_buf = g_tape_in;
+    g_tp_buf_owned = 0;
+    YeptrisStatus st = yeptris_parse_json_tape(g_tp_buf, len, &g_tp);
+    if (st != YEPTRIS_OK) {
+        capture_error();
+        tape_release_source();
+        return (int)st;
+    }
+    g_tp_live = 1;
+    g_tp_seq++;
+    tape_publish_info();
     return YEPTRIS_OK;
 }
 
 /* The retained source span — the bytes the str records' offs/lens
- * index (the owned twin's buffer or the copying twin's copy). The
- * host's strings face decodes every str value from it in ONE pass
- * (#78); NULL when no tape is live. The span dies with the tape
- * (free / the next parse) — the host slices it while live. */
+ * index (the owned twin's buffer, the copying twin's copy or the
+ * borrowed input arena). The host's strings face decodes every str
+ * value from it in ONE pass (#78); NULL when no tape is live. The span
+ * dies with the tape (free / the next parse) — the host slices it
+ * while live. */
 EMSCRIPTEN_KEEPALIVE
 const char *yeptris_wasm_tape_source(void) { return g_tp_live ? g_tp_buf : NULL; }
 
 EMSCRIPTEN_KEEPALIVE
 int yeptris_wasm_tape_count(void) { return g_tp_live ? (int)g_tp.count : 0; }
 
-/* The live tape's column block (yeptris-ts#97): the materialize call
- * answers the seq, the record count and the three column pointers HERE,
- * at a fixed address, so the host reads them straight off the heap
- * after the ONE crossing instead of paying four more (count, kinds,
- * offs, lens) for four 32-bit words. Valid only after a successful
- * yeptris_wasm_tape_columns(): the words are republished on every
- * success and never read otherwise. wasm32 addresses are 32-bit. */
-static uint32_t g_tp_info[5]; /* seq, count, kinds, offs, lens */
-
+/* The column block's address (yeptris-ts#97; the block itself is
+ * declared with the tape state above). The materialize call below
+ * republishes it for the lazy record-primary routes and for older
+ * hosts that call it before reading; the parse doors publish it
+ * directly on the strict route (#97's remainder). */
 EMSCRIPTEN_KEEPALIVE
 const uint32_t *yeptris_wasm_tape_info(void) { return g_tp_info; }
 
@@ -2302,11 +2493,7 @@ int yeptris_wasm_tape_columns(void) {
     if (yeptris_tape_columns(&g_tp) != 0) {
         return YEPTRIS_ERROR_MEMORY;
     }
-    g_tp_info[0] = g_tp_seq;
-    g_tp_info[1] = (uint32_t)g_tp.count;
-    g_tp_info[2] = (uint32_t)(uintptr_t)g_tp.kinds;
-    g_tp_info[3] = (uint32_t)(uintptr_t)g_tp.offs;
-    g_tp_info[4] = (uint32_t)(uintptr_t)g_tp.lens;
+    tape_publish_info();
     return YEPTRIS_OK;
 }
 
@@ -2339,8 +2526,10 @@ void yeptris_wasm_tape_free(void) {
         yeptris_tape_free(&g_tp);
         g_tp_live = 0;
     }
-    free(g_tp_buf);
-    g_tp_buf = NULL;
+    tape_release_source();
+    g_tp_info[0] = 0;
+    g_tp_info[5] = 0;
+    g_tp_info[6] = 0;
 }
 
 /* ---- the CBOR face (cbor.h) --------------------------------------------
