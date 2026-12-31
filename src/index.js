@@ -288,6 +288,34 @@ async function mod() {
     }
   }
   cached = m;
+  // One-time warm-up of the hot JSON doors (yeptris-ts#2013): a fresh
+  // V8 module runs the JS wrappers in the interpreter and the wasm in
+  // Liftoff, so the first calls of a process price 5-10x the steady
+  // state. Running the hot doors here — inside the lazy init every
+  // async door already pays on its first call — puts the wrapper
+  // functions and the engine parse into their optimized tiers before
+  // the caller's first real call: measured ~3.5x on the tape face and
+  // ~2x on the DOM faces of a cold process, for a one-time ~4-17 ms
+  // of init CPU (the V8 tier compilation a cold process otherwise
+  // pays during its first timed calls). A stale dist lacking a face
+  // throws in its probe; the warm-up swallows it (the face's own
+  // call-time refusal is its contract).
+  try {
+    const warmDoc = '{"a":[1,2,3],"b":"x","c":true}';
+    for (let i = 0; i < 600; i++) {
+      const t = parseJsonTapeCore(m, warmDoc);
+      t.columns();
+      t.free();
+    }
+    if (typeof m._yeptris_wasm_json_load === "function" &&
+        typeof m._yeptris_wasm_json_dump === "function") {
+      for (let i = 0; i < 300; i++) {
+        serializeJsonCore(m, parseJsonCore(m, warmDoc));
+      }
+    }
+  } catch (e) {
+    // a stale dist's missing export is refused at the face's own call
+  }
   return cached;
 }
 
