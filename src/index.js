@@ -1111,6 +1111,47 @@ function jsonProbe(mod, who) {
   }
 }
 
+/** The gate's self-render word address (yeptris-ts#115): the shim
+ * publishes [selfrender] at a fixed heap word on every json_gate call,
+ * so the host reads it straight off the heap with no extra crossing
+ * (the out_info pattern). 0 on a dist built before the gate export. */
+let jsonGateInfo = { mod: null, addr: 0 };
+
+function jsonGateAddr(mod) {
+  const probe = mod._yeptris_wasm_json_gate_info;
+  if (typeof probe !== "function") {
+    return 0;
+  }
+  if (jsonGateInfo.mod !== mod) {
+    jsonGateInfo = { mod, addr: probe() };
+  }
+  return jsonGateInfo.addr;
+}
+
+/** The single-pass generation memo (yeptris-ts#115): the last strict
+ * parse's text and the gate's self-render verdict for it. A gate
+ * acceptance proves those bytes ARE that text and that the engine's
+ * compact writer reproduces them byte for byte (no backslash, no
+ * float outside strings — clean UTF-8 strings copy raw); when
+ * serializeJson stringifies a value to the very same text, the answer
+ * is that text — no second engine parse, no writer walk, no crossing.
+ * Anything else (pretty, a different or edited value, a
+ * non-self-rendering document) takes the full engine path unchanged.
+ * The facts are a property of the text alone, so a stale memo can
+ * only miss, never lie. The same memo answers a repeated parse of
+ * equal text: JS strings are immutable, so the acceptance holds and
+ * only JSON.parse runs (the value stays fresh on every call). */
+const jsonParseMemo = { mod: null, text: null, selfRender: false, known: false };
+
+/** The facts scan's result bits (the shim's yeptris_wasm_scan_json_facts
+ * and src/yeptris_wasm_simd.c share these values). The scan runs in
+ * wasm over the encoded bytes at every size: the SIMD128 scan + the
+ * crossing prices ~0.15 us on the 142-byte doc, cheaper than a JS
+ * char loop (and the memo makes repeats skip it). */
+const JSON_FACT_SELF = 1; // the compact writer reproduces the text
+const JSON_FACT_DEEP = 2; // a container reaches the engine's 256-level cap
+const JSON_FACT_ESCAPE = 4; // a backslash byte exists (engine gate decides)
+
 /** The one wire JSON.parse refuses: a NON-FINITE number. RFC 8259 puts
  * no range on a number, so the strict gate admits `1e400` and the engine
  * holds inf — which its writer spells "inf"/"-inf" (json.h: the words no
@@ -1155,11 +1196,101 @@ function repairNonFinite(wire) {
 function parseJsonCore(mod, data) {
   jsonProbe(mod, "parseJson");
   const isStr = typeof data === "string";
+  if (isStr && jsonParseMemo.mod === mod && jsonParseMemo.text === data &&
+      jsonParseMemo.known) {
+    // the same-text memo (yeptris-ts#115): JS strings are immutable,
+    // so a strict acceptance already settled for this text still holds
+    // (=== is a pointer fast path for the same string value, a content
+    // compare otherwise) — JSON.parse materializes a fresh value and
+    // the verdict is not re-derived
+    return JSON.parse(data);
+  }
+  const gate = mod._yeptris_wasm_json_gate;
+  const gateAddr = typeof gate === "function" ? jsonGateAddr(mod) : 0;
+  if (isStr && gateAddr !== 0) {
+    // the JSON.parse-first fast lane (yeptris-ts#115): V8 materializes
+    // the value anyway, and for a backslash-free string the strict
+    // gate's remaining guarantees beyond JSON.parse are the 256-level
+    // container cap and UTF-8 (always valid for an encoded JS string).
+    // The facts scan answers the cap and the self-render verdict, so
+    // a backslash-free integer/clean-string doc never crosses into the
+    // engine at all. Escaped or cap-reaching documents take the engine
+    // gate (the escape grammar and the pinned refusal are the engine's).
+    let value;
+    let parsed = true;
+    try {
+      value = JSON.parse(data);
+    } catch {
+      parsed = false; // the engine gate below owns the pinned error
+    }
+    if (parsed) {
+      const scanFacts = mod._yeptris_wasm_json_scan_facts;
+      let facts;
+      if (typeof scanFacts === "function") {
+        const [ptr, len, owned] = textIn(mod, data);
+        try {
+          facts = scanFacts(ptr, len);
+        } finally {
+          freeIn(mod, ptr, owned);
+        }
+      } else {
+        facts = JSON_FACT_ESCAPE; // no scan export: the engine gate decides
+      }
+      if (facts === 0 || facts === JSON_FACT_SELF) {
+        jsonParseMemo.mod = mod;
+        jsonParseMemo.text = data;
+        jsonParseMemo.selfRender = facts === JSON_FACT_SELF;
+        jsonParseMemo.known = true;
+        return value;
+      }
+      const [ptr, len, owned] = textIn(mod, data);
+      try {
+        if (gate(ptr, len) !== 0) {
+          jsonParseMemo.known = false;
+          jsonParseMemo.text = null;
+          throw failFrom(mod);
+        }
+        jsonParseMemo.mod = mod;
+        jsonParseMemo.text = data;
+        jsonParseMemo.selfRender = mod.HEAPU32[gateAddr >> 2] === 1;
+        jsonParseMemo.known = true;
+        return value;
+      } finally {
+        freeIn(mod, ptr, owned);
+      }
+    }
+  }
   const [ptr, len, owned] = isStr
     ? textIn(mod, data)
     : bytesInTextArena(mod, data, "parseJson", "JSON bytes");
   try {
     let text = isStr ? data : null;
+    if (gateAddr !== 0) {
+      // the strict gate without the document build (yeptris-ts#115):
+      // the same RFC 8259 verdict and error text, plus the self-render
+      // verdict the generation face consumes (a heap word, no crossing)
+      if (gate(ptr, len) !== 0) {
+        jsonParseMemo.known = false;
+        jsonParseMemo.text = null;
+        throw failFrom(mod);
+      }
+      const selfRender = mod.HEAPU32[jsonGateAddr(mod) >> 2] === 1;
+      if (text === null) {
+        text = decoder.decode(mod.HEAPU8.subarray(ptr, ptr + len));
+      }
+      try {
+        const value = JSON.parse(text);
+        jsonParseMemo.mod = mod;
+        jsonParseMemo.text = text;
+        jsonParseMemo.selfRender = selfRender;
+        jsonParseMemo.known = true;
+        return value;
+      } catch (err) {
+        if (!(err instanceof SyntaxError)) throw err;
+        // the gate accepted text V8 refuses — no such input on the
+        // pinned engine (belt and braces): the render route decides
+      }
+    }
     if (typeof mod._yeptris_wasm_json_check === "function") {
       // the strict gate's verdict, then V8 materializes the caller's
       // own text (yeptris-ts#2013): the value is the one the engine's
@@ -1204,11 +1335,13 @@ function parseJsonCore(mod, data) {
  * contract) or a non-negative integer (that many spaces). Unknown or
  * mistyped options throw TypeError (the dump precedent); nothing is
  * silently ignored. */
+const JSON_SERIALIZE_DEFAULTS = Object.freeze({ pretty: false, indent: undefined });
+
 function parseSerializeJsonOptions(options, who) {
-  const o = { pretty: false, indent: undefined }; // undefined = two spaces
   if (options === undefined || options === null) {
-    return o;
+    return JSON_SERIALIZE_DEFAULTS;
   }
+  const o = { pretty: false, indent: undefined }; // undefined = two spaces
   if (typeof options !== "object") {
     throw new TypeError(`yeptris: ${who} options must be an object`);
   }
@@ -1259,6 +1392,15 @@ function serializeJsonCore(mod, value, options) {
   if (text === undefined) {
     throw new TypeError(
       "yeptris: serializeJson needs a JSON-serializable value — JSON.stringify answered undefined");
+  }
+  if (!pretty && indent === undefined &&
+      jsonParseMemo.mod === mod && jsonParseMemo.text === text &&
+      jsonParseMemo.selfRender) {
+    // the parsed document's bytes ARE the stringified wire and the
+    // engine's compact writer reproduces them byte for byte
+    // (yeptris-ts#115): the serialized answer is the wire itself — no
+    // second engine parse, no writer walk, no crossing
+    return text;
   }
   let ind = null;
   try {

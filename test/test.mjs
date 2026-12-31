@@ -2249,7 +2249,12 @@ test("tape: an exhausted heap refuses the input instead of writing through addre
         (e) => e.name === "RangeError" && /heap is exhausted/.test(e.message));
       await assert.rejects(() => parseJsonTape(new Uint8Array([0x31])), RangeError);
       await assert.rejects(() => load("a: 1\n"), RangeError); // every text face rides the crossing
-      if (!CBOR_SKIP) await assert.rejects(() => loadCbor(new Uint8Array([1])), RangeError);
+      // the CBOR probe inline (CBOR_SKIP is a later top-level const: a
+      // test body can run while a top-level await still suspends the
+      // module evaluation, so the earlier test must not read it)
+      if (typeof m._yeptris_wasm_cbor_load === "function") {
+        await assert.rejects(() => loadCbor(new Uint8Array([1])), RangeError);
+      }
     } finally {
       m._malloc = real;
       m._yeptris_wasm_tape_input_reserve = realTapeReserve;
@@ -2683,34 +2688,6 @@ test("json door: the gate-only route and the render route answer identically (#2
     } finally {
       m._yeptris_wasm_json_check = check;
     }
-  });
-
-test("out: deleting the out info block falls back to the per-word doors (#2013)",
-  async () => {
-    const { load, dump, loadJSON, parseJson, serializeJson, wasmModule } =
-      await import("../src/index.js");
-    const m = await wasmModule();
-    const info = m._yeptris_wasm_out_info;
-    assert.equal(typeof info, "function");
-    const before = [
-      await dump({ a: [1, 2] }),
-      await load("a: [1, 2]\n"),
-      await loadJSON('{"a": 1}'),
-      await parseJson('{"a": 1}'),
-      await serializeJson({ a: [1, 2] }),
-    ];
-    delete m._yeptris_wasm_out_info;
-    const after = [
-      await dump({ a: [1, 2] }),
-      await load("a: [1, 2]\n"),
-      await loadJSON('{"a": 1}'),
-      await parseJson('{"a": 1}'),
-      await serializeJson({ a: [1, 2] }),
-    ];
-    m._yeptris_wasm_out_info = info;
-    assert.deepEqual(after, before);
-    // the restored block answers again
-    assert.deepEqual(await parseJson('{"back":true}'), { back: true });
   });
 
 test("json door: parseJson/serializeJson/loadJSON answer Promises and never throw synchronously (#2013)",
@@ -3355,6 +3332,172 @@ test("json door: the module guard carries the exports; a stale dist is refused b
       m._yeptris_wasm_json_load = realLoad;
     }
     // the export is back: the door answers again
+    assert.deepEqual(await parseJson('{"back":true}'), { back: true });
+  });
+
+test("json door: the single-pass generation memo answers the stringified wire (yeptris-ts#115)",
+  { skip: JSON_SKIP }, async () => {
+    const { parseJson, serializeJson, init, wasmModule } = await import("../src/index.js");
+    await init();
+    const m = await wasmModule();
+    assert.equal(typeof m._yeptris_wasm_json_gate, "function",
+      "the dist must carry the JSON gate (rebuild with build.sh)");
+    assert.equal(typeof m._yeptris_wasm_json_gate_info, "function");
+    assert.equal(typeof m._yeptris_wasm_json_scan_facts, "function");
+    assert.equal(m._yeptris_wasm_simd_enabled(), 1,
+      "the wasm build must carry the SIMD128 kernel table");
+    // the self-rendering class — compact ASCII integers, clean strings,
+    // literals: parseJson then serializeJson answers the very text (the
+    // engine's compact writer reproduces it byte for byte)
+    const selfDocs = [
+      '{"a":1,"b":[1,2,{"c":null}],"d":true,"e":"x"}',
+      '{"config":{"n":5432,"on":true,"off":false,"nil":null,"s":"a.b c/e"}}',
+      '{"users":[{"id":1,"name":"User 1","ok":false},{"id":2,"name":"User 2"}]}',
+      '{"big":12345678901234567000,"neg":-42,"z":0}',
+      '{"1":1,"b":2,"a":3}', "[]", "{}", '"plain"', "42", "-7", "true", "false", "null",
+      '{"deep":{"a":[[[[{"b":1}]]]]}}',
+    ];
+    for (const doc of selfDocs) {
+      const v = await parseJson(doc);
+      assert.equal(await serializeJson(v), doc, doc);
+      assert.equal(await serializeJson(v), JSON.stringify(v), doc);
+      assert.equal(await serializeJson(v), await serializeJson(v, { pretty: false }), doc);
+    }
+    // float / escape / whitespace / duplicate-key / non-ASCII texts: the
+    // engine writer decides — the memo must NOT answer the caller's text
+    assert.equal(await serializeJson(await parseJson('{"v":1e-7}')), '{"v":0.0000001}');
+    assert.equal(await serializeJson(await parseJson('{"v":1.0}')), '{"v":1}');
+    assert.equal(await serializeJson(await parseJson('{"s":"a\\nb"}')), '{"s":"a\\nb"}');
+    assert.equal(await serializeJson(await parseJson('  {"a": 1}  ')), '{"a":1}');
+    assert.equal(await serializeJson(await parseJson('{"a":1,"a":2}')), '{"a":2}');
+    assert.equal(await serializeJson(await parseJson('{"2":1,"1":2}')), '{"1":2,"2":1}');
+    assert.equal(await serializeJson(await parseJson('{"u":"\\u00e9\\ud83d\\ude00"}')),
+      '{"u":"é😀"}');
+    assert.equal(await serializeJson(await parseJson('{"u":"é😀"}')), '{"u":"é😀"}');
+    assert.equal(await serializeJson(await parseJson('{"t":true,"f":false}')),
+      JSON.stringify({ t: true, f: false }));
+    // a mutated value or a different value takes the engine path
+    const mutated = await parseJson('{"a":1}');
+    mutated.a = 2;
+    assert.equal(await serializeJson(mutated), '{"a":2}');
+    const fresh = await parseJson('{"a":1}');
+    assert.deepEqual(fresh, { a: 1 });
+    assert.equal(await serializeJson({ a: 1 }), '{"a":1}');
+    // JSON.parse still materializes a fresh value on every call — the
+    // identity memo remembers only the verdict, never the value
+    const same = '{"k":[1,2,3],"n":1}';
+    const p1 = await parseJson(same);
+    const p2 = await parseJson(same);
+    assert.notEqual(p1, p2);
+    assert.deepEqual(p1, p2);
+    p1.k.push(4);
+    assert.deepEqual(p2.k, [1, 2, 3]);
+    // pretty never rides the memo
+    assert.equal(await serializeJson({ a: 1 }, { pretty: true }), '{\n  "a": 1\n}');
+    // the bytes door answers the same value and memo
+    const enc = new TextEncoder();
+    assert.deepEqual(await parseJson(enc.encode('{"a":1}')), { a: 1 });
+    assert.equal(await serializeJson({ a: 1 }), '{"a":1}');
+    // the large-document tier (SIMD facts scan) answers the same as the
+    // JS small tier: one self-rendering and one float document
+    const bigSelf = '{"rows":[' + Array.from({ length: 200 }, (_, i) => `{"id":${i},"ok":true}`).join(",") + "]}";
+    assert.equal(await serializeJson(await parseJson(bigSelf)), bigSelf);
+    const bigFloat = '{"rows":[' + Array.from({ length: 200 }, (_, i) => `{"v":1e-7,"i":${i}}`).join(",") + "]}";
+    const bf = await parseJson(bigFloat);
+    const want = "{" + '"rows":[' + Array.from({ length: 200 }, (_, i) => `{"v":0.0000001,"i":${i}}`).join(",") + "]}";
+    assert.equal(await serializeJson(bf), want);
+  });
+
+test("json door: the gate keeps the engine's verdicts and error channel (yeptris-ts#115)",
+  { skip: JSON_SKIP }, async () => {
+    const { parseJson, wasmModule } = await import("../src/index.js");
+    const m = await wasmModule();
+    const docs = [
+      '{"a":1,"b":[1,2,{"c":null}],"d":true,"e":"x"}',
+      '{"esc":"\\n\\t\\"\\\\/\\u00e9\\ud83d\\ude00","nul":"a\\u0000b"}',
+      '{"a":1,"a":2}', '{"__proto__":{"x":1}}', '{"2":1,"1":2}',
+      "1e400", "-1e400", "12345678901234567890", "-0", "1e23", "42", '"x"', "null", "[]", "{}",
+      ' \n{"a": 1,\t"b" : [ 1 , 2 ]}\r\n',
+      "[".repeat(256) + "1" + "]".repeat(256),
+    ];
+    const bad = [
+      '{"a":', '{"a":1.2.3}', '[1,]', "01", "{} {}", '"\\ud800"', '["\\udfff\\ud800"]',
+      "NaN", "{a:1}", "// c\n{}", "\ufeff{}", "", "   ",
+      "[" + "\t" + "[".repeat(255) + "1" + "]".repeat(256),
+      "[" + '"é",' + "[".repeat(255) + "1" + "]".repeat(255) + "]",
+      "[".repeat(257) + "1" + "]".repeat(257),
+    ];
+    const enc = new TextEncoder();
+    const gate = m._yeptris_wasm_json_gate;
+    try {
+      for (const text of docs) {
+        const fast = await parseJson(text);
+        const bytes = await parseJson(enc.encode(text));
+        assert.deepEqual(fast, bytes, text);
+        assert.deepEqual(fast, JSON.parse(text), text);
+        delete m._yeptris_wasm_json_gate; // force the gate-free json_check door
+        const slow = await parseJson(text);
+        m._yeptris_wasm_json_gate = gate;
+        assert.deepEqual(fast, slow, text);
+      }
+      for (const text of bad) {
+        let ef;
+        let eg;
+        try { await parseJson(text); } catch (e) { ef = e; }
+        delete m._yeptris_wasm_json_gate;
+        try { await parseJson(text); } catch (e) { eg = e; }
+        m._yeptris_wasm_json_gate = gate;
+        assert.equal(ef?.name, "YamlError", JSON.stringify(text));
+        assert.equal(ef.message, eg?.message, JSON.stringify(text));
+        assert.equal(ef.line, eg?.line, JSON.stringify(text));
+        assert.equal(ef.column, eg?.column, JSON.stringify(text));
+      }
+    } finally {
+      m._yeptris_wasm_json_gate = gate;
+    }
+    // the facts scan export answers the three facts the memo consumes
+    const ptr = m._malloc(4096);
+    try {
+      const put = (s) => { const b = enc.encode(s); m.HEAPU8.set(b, ptr); return b.length; };
+      const facts = (s) => m._yeptris_wasm_json_scan_facts(ptr, put(s));
+      assert.equal(facts('{"a":1,"t":true,"f":false}'), 1);
+      assert.equal(facts('{"a":1e3}'), 0);
+      assert.equal(facts('{"a":1.5}'), 0);
+      assert.equal(facts('{"u":"é"}'), 1); // raw UTF-8 strings copy clean
+      assert.equal(facts('{"u":"\\u00e9"}'), 4); // an escape: the gate decides
+      assert.equal(facts('{"s":"a\\nb"}'), 4);
+      assert.equal(facts("[".repeat(256) + "]".repeat(256)), 2);
+      assert.equal(facts("[".repeat(257) + "]".repeat(257)), 2);
+    } finally {
+      m._yeptris_wasm_free(ptr);
+    }
+  });
+
+test("out: deleting the out info block falls back to the per-word doors (#2013)",
+  async () => {
+    const { load, dump, loadJSON, parseJson, serializeJson, wasmModule } =
+      await import("../src/index.js");
+    const m = await wasmModule();
+    const info = m._yeptris_wasm_out_info;
+    assert.equal(typeof info, "function");
+    const before = [
+      await dump({ a: [1, 2] }),
+      await load("a: [1, 2]\n"),
+      await loadJSON('{"a": 1}'),
+      await parseJson('{"a": 1}'),
+      await serializeJson({ a: [1, 2] }),
+    ];
+    delete m._yeptris_wasm_out_info;
+    const after = [
+      await dump({ a: [1, 2] }),
+      await load("a: [1, 2]\n"),
+      await loadJSON('{"a": 1}'),
+      await parseJson('{"a": 1}'),
+      await serializeJson({ a: [1, 2] }),
+    ];
+    m._yeptris_wasm_out_info = info;
+    assert.deepEqual(after, before);
+    // the restored block answers again
     assert.deepEqual(await parseJson('{"back":true}'), { back: true });
   });
 
