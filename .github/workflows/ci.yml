@@ -1,4 +1,13 @@
-name: CI
+# CI — the PR/push test lane for yeptris-ts.
+#
+# The build/test matrix is the shared npm-wasm-release workflow in its
+# dry-run mode (publish: false): the plan job reads leptris-runtime.toml
+# (the runtime SSOT), build-test checks out leptris/yeptris at the SSOT
+# engine_version tag, installs the SSOT emsdk, builds the wasm under the
+# zero-warning gate and runs the full `npm test` on the SSOT node x os
+# matrix. No engine ref, node version or emsdk pin is inlined here.
+
+name: ci
 
 on:
   push:
@@ -12,50 +21,12 @@ concurrency:
 
 permissions:
   contents: read
-
-env:
-  # The engine source the wasm is built from. PINNED (the pin law: a
-  # moving ref: main would silently pick up engine breakage mid-wave).
-  # The v0.6.124 tag — the same pin publish.yml rides (one engine per
-  # wave). The streaming faces (#101) need its slice/buffer accessors
-  # (yeptris_stream_iter_slice/_buffer): the v0.6.60 pin this lane
-  # rode predates them, so the shim's window advance cannot link there.
-  ENGINE_REF: 1699c425fffdfdc0c5638de90721513d6bf0f5eb # the v0.6.126 tag
+  actions: read
 
 jobs:
   test:
-    name: wasm build + node test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Checkout engine repository
-        uses: actions/checkout@v4
-        with:
-          repository: leptris/yeptris
-          ref: ${{ env.ENGINE_REF }}
-          path: engine
-      - uses: mymindstorm/setup-emsdk@v14
-        with:
-          version: "3.1.50"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - name: Build (zero-warning gate)
-        run: |
-          set -o pipefail
-          ./build.sh 2>&1 | tee build.log
-          # The wasm32 build is the only lane that compiles the engine with
-          # 32-bit size_t/uintptr_t — warnings there are real portability
-          # bugs (truncated 64-bit constants, UB shifts), not noise.
-          ! grep -q "warning:" build.log || {
-            echo "::error::emcc emitted warnings — wasm32 portability class"
-            exit 1
-          }
-        env:
-          ENGINESRC: ${{ github.workspace }}/engine/src
-      - name: node --test
-        run: node --test test/test.mjs
+    uses: leptris/.github/.github/workflows/npm-wasm-release.yml@main
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      publish: false
+    secrets: inherit

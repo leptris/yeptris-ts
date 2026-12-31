@@ -1,0 +1,19 @@
+# leptris-runtime.toml — the runtime SSOT for yeptris-ts.
+# The contract: leptris/.github docs/runtime-native-release.md.
+#
+# Every matrix, node version, emsdk pin and engine ref the shared
+# TypeScript/WASM workflows run is derived from this file through the
+# plan job; no workflow inlines one. The engine is checked out at
+# v<engine_version>; package_version must equal package.json version.
+
+engine_repo = "leptris/yeptris"
+engine_version = "0.6.126"
+package_version = "0.6.126"
+runtime = "ts"
+
+[ts]
+node = ["20", "22", "24"]
+emsdk = "3.1.50"
+os = ["ubuntu-latest", "macos-latest", "windows-latest"]
+engine_version_fn = "version"
+setup_emsdk = "v16"

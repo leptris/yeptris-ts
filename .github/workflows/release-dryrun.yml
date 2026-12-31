@@ -1,0 +1,38 @@
+# Release dry run — the rehearsal lane for the shared npm-wasm-release
+# train (leptris/.github docs/runtime-native-release.md §5.6).
+#
+# Runs on PRs that touch the release machinery: the shared workflow's
+# plan job validates leptris-runtime.toml against package.json (and the
+# action-pin drift assertion), then build-test runs the full SSOT
+# node x os matrix with publish: false — no npm publish, no tag, no
+# release.
+
+name: release-dryrun
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release*.yml'
+      - '.github/workflows/wasm-smoke.yml'
+      - 'leptris-runtime.toml'
+      - 'package.json'
+      - 'build.sh'
+      - 'src/**'
+      - 'scripts/runtime_smoke.mjs'
+  workflow_dispatch:
+
+concurrency:
+  group: release-dryrun-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  release:
+    uses: leptris/.github/.github/workflows/npm-wasm-release.yml@main
+    with:
+      ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      publish: false
+    secrets: inherit
