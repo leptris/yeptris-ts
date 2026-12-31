@@ -2231,14 +2231,29 @@ test("tape: an exhausted heap refuses the input instead of writing through addre
     const { parseJsonTape, load, loadCbor, wasmModule } = await import("../src/index.js");
     const m = await wasmModule();
     const real = m._malloc;
+    const realTapeReserve = m._yeptris_wasm_tape_input_reserve;
+    const realTextReserve = m._yeptris_wasm_text_input_reserve;
     try {
       m._malloc = () => 0; // what an exhausted wasm heap answers
-      await assert.rejects(() => parseJsonTape('{"a":1}'), (e) => e.name === "RangeError" && /heap is exhausted/.test(e.message));
+      // documents past the input arena (yeptris-ts#2013) take the
+      // malloc crossing and must refuse, never write through address 0
+      await assert.rejects(() => parseJsonTape('"' + "a".repeat(6000) + '"'),
+        (e) => e.name === "RangeError" && /heap is exhausted/.test(e.message));
+      await assert.rejects(() => parseJsonTape(new Uint8Array(16385)), RangeError);
+      await assert.rejects(() => load("a: " + "x".repeat(6000) + "\n"), RangeError);
+      // a dist without the arena exports (the capability fallback) takes
+      // the malloc crossing even for a small document: the same refusal
+      delete m._yeptris_wasm_tape_input_reserve;
+      delete m._yeptris_wasm_text_input_reserve;
+      await assert.rejects(() => parseJsonTape('{"a":1}'),
+        (e) => e.name === "RangeError" && /heap is exhausted/.test(e.message));
       await assert.rejects(() => parseJsonTape(new Uint8Array([0x31])), RangeError);
       await assert.rejects(() => load("a: 1\n"), RangeError); // every text face rides the crossing
       if (!CBOR_SKIP) await assert.rejects(() => loadCbor(new Uint8Array([1])), RangeError);
     } finally {
       m._malloc = real;
+      m._yeptris_wasm_tape_input_reserve = realTapeReserve;
+      m._yeptris_wasm_text_input_reserve = realTextReserve;
     }
     // the module is intact: the next parses answer normally
     assert.deepEqual((await load("a: 1\n")), { a: 1 });
@@ -2511,6 +2526,219 @@ test("parseJsonTapeColumnsSync refuses before init like every Sync form", async 
   const fresh = await import("../src/index.js?uninitialized-97");
   assert.throws(() => fresh.parseJsonTapeColumnsSync("{}"), /await init\(\) first/);
 });
+
+// ---- the boundary folds (yeptris-ts#2013) --------------------------------
+//
+// The serialbench js/wasm JSON rows price a small-document fixed cost:
+// four wasm crossings plus a malloc/free per tape iteration, a malloc
+// and two output crossings per DOM answer, and the engine's render walk
+// where the caller's own text already carries the value. These pins
+// hold what the cuts must not change: every value and refusal, the
+// arena reuse laws (a live tape survives a DOM call; two small inputs
+// of the text doors coexist), the packed snapshot, and the capability
+// probes (deleting an export falls back to the older doors).
+
+test("tape: a DOM call between parse and read leaves a live tape intact (the separate arenas)",
+  async () => {
+    const { parseJsonTape, parseJson, serializeJson, load } = await import("../src/index.js");
+    const src = '{"key":"value","list":[1,2,3],"u":"\u00e9"}';
+    const tape = await parseJsonTape(src);
+    assert.deepEqual(tape.strings(), ["key", "value", "list", "u", "\u00e9"]);
+    const before = tape.columns();
+    // the DOM doors take the TEXT arena; the tape's source is the TAPE
+    // arena — neither can clobber the other
+    assert.deepEqual(await parseJson('{"dom":"a different small document"}'),
+      { dom: "a different small document" });
+    assert.deepEqual(await serializeJson({ dom: "another" }), '{"dom":"another"}');
+    assert.deepEqual(await load("dom: yaml\n"), { dom: "yaml" });
+    assert.deepEqual(tape.strings(), ["key", "value", "list", "u", "\u00e9"]);
+    const after = tape.columns();
+    assert.deepEqual(Array.from(after.kinds), Array.from(before.kinds));
+    assert.deepEqual(Array.from(after.offs), Array.from(before.offs));
+    assert.deepEqual(Array.from(after.lens), Array.from(before.lens));
+    tape.free();
+  });
+
+test("tape: the parse door publishes the column block and the packed snapshot (#2013)",
+  async () => {
+    const { init, parseJsonTapeSync, wasmModule } = await import("../src/index.js");
+    await init();
+    const m = await wasmModule();
+    assert.equal(typeof m._yeptris_wasm_tape_input_reserve, "function",
+      "the dist must carry the arena doors (rebuild with build.sh)");
+    assert.equal(typeof m._yeptris_wasm_tape_parse_in, "function");
+    assert.equal(typeof m._yeptris_wasm_text_input_reserve, "function");
+    assert.equal(typeof m._yeptris_wasm_out_info, "function");
+    assert.equal(typeof m._yeptris_wasm_json_check, "function");
+    const addr = m._yeptris_wasm_tape_info();
+    const t = parseJsonTapeSync('{"a":"hi","n":2.5}'); // 7 records
+    const count = t.count;
+    assert.equal(count, 7);
+    const seq = m._yeptris_wasm_tape_seq();
+    assert.equal(m.HEAPU32[addr >> 2], seq, "the parse published the block");
+    assert.equal(m.HEAPU32[(addr >> 2) + 1], count);
+    const snapPtr = m.HEAPU32[(addr >> 2) + 5];
+    const snapLen = m.HEAPU32[(addr >> 2) + 6];
+    const kEnd = (count + 3) & ~3;
+    assert.ok(snapPtr > 0, "a small tape publishes the packed snapshot");
+    assert.equal(snapLen, kEnd + 8 * count);
+    const bytes = m.HEAPU8.slice(snapPtr, snapPtr + snapLen);
+    const cols = t.columns();
+    const offs = new Uint32Array(bytes.buffer, kEnd, count);
+    const lens = new Uint32Array(bytes.buffer, kEnd + 4 * count, count);
+    assert.deepEqual(Array.from(cols.kinds), Array.from(bytes.subarray(0, count)));
+    assert.deepEqual(Array.from(cols.offs), Array.from(offs));
+    assert.deepEqual(Array.from(cols.lens), Array.from(lens));
+    t.free();
+    assert.equal(m.HEAPU32[addr >> 2], 0, "free clears the block's seq");
+    assert.equal(m.HEAPU32[(addr >> 2) + 5], 0, "free clears the pack words");
+    // past the pack threshold (256 records): no pack, the generic copy
+    // answers whole columns byte-equal to the legacy per-word doors
+    const bigSrc = JSON.stringify(Array.from({ length: 300 }, (_, i) => i));
+    const big = parseJsonTapeSync(bigSrc);
+    assert.ok(big.count > 256);
+    assert.equal(m.HEAPU32[(addr >> 2) + 5], 0, "a large tape publishes no pack");
+    const bc = big.columns();
+    assert.equal(bc.kinds.length, big.count);
+    assert.equal(bc.offs[big.count - 1], 1); // the close links back to the seq-open
+    big.free();
+    const legacy = parseJsonTapeSync(bigSrc);
+    const info = m._yeptris_wasm_tape_info;
+    try {
+      delete m._yeptris_wasm_tape_info;
+      const lc = legacy.columns();
+      assert.deepEqual(Array.from(lc.kinds), Array.from(bc.kinds));
+      assert.deepEqual(Array.from(lc.offs), Array.from(bc.offs));
+      assert.deepEqual(Array.from(lc.lens), Array.from(bc.lens));
+    } finally {
+      m._yeptris_wasm_tape_info = info;
+    }
+    legacy.free();
+  });
+
+test("tape: documents past the arena threshold take the malloc door (both input doors)",
+  async () => {
+    const { parseJsonTape } = await import("../src/index.js");
+    const text = JSON.stringify({ pad: "x".repeat(20000), n: 1 });
+    const t1 = await parseJsonTape(text);
+    assert.deepEqual(t1.strings(), ["pad", "x".repeat(20000), "n"]);
+    const c1 = t1.columns();
+    t1.free();
+    const t2 = await parseJsonTape(new TextEncoder().encode(text));
+    assert.deepEqual(t2.strings(), ["pad", "x".repeat(20000), "n"]);
+    const c2 = t2.columns();
+    assert.deepEqual(Array.from(c2.offs), Array.from(c1.offs));
+    assert.deepEqual(Array.from(c2.lens), Array.from(c1.lens));
+    t2.free();
+  });
+
+test("json door: the gate-only route and the render route answer identically (#2013)",
+  async () => {
+    const { parseJson, wasmModule } = await import("../src/index.js");
+    const m = await wasmModule();
+    assert.equal(typeof m._yeptris_wasm_json_check, "function",
+      "the dist must carry the gate-only export (rebuild with build.sh)");
+    const check = m._yeptris_wasm_json_check;
+    const docs = [
+      '{"a":1,"b":[1,2,{"c":null}],"d":true,"e":"x"}',
+      '{"esc":"\\n\\t\\"\\\\/\\u00e9\\ud83d\\ude00","nul":"a\\u0000b"}',
+      '{"a":1,"a":2}', '{"1":1,"10":10,"01":1}', '{"__proto__":{"x":1}}',
+      "1e400", "-1e400", "12345678901234567890", "9007199254740993",
+      "-0", "1e23", "42", '"x"', "null", "[]", "{}",
+      ' \n{"a": 1,\t"b" : [ 1 , 2 ]}\r\n',
+    ];
+    const enc = new TextEncoder();
+    try {
+      for (const text of docs) {
+        const fast = await parseJson(text);
+        const fastBytes = await parseJson(enc.encode(text));
+        delete m._yeptris_wasm_json_check;
+        const slow = await parseJson(text);
+        const slowBytes = await parseJson(enc.encode(text));
+        m._yeptris_wasm_json_check = check;
+        assert.deepEqual(fast, slow, text);
+        assert.deepEqual(fastBytes, slowBytes, `bytes: ${text}`);
+        assert.deepEqual(fast, JSON.parse(text), text);
+      }
+      for (const bad of ['{"a":', '{"a":1.2.3}', '[1,]', "01", "{} {}", '"\\ud800"']) {
+        let ef;
+        let es;
+        try { await parseJson(bad); } catch (e) { ef = e; }
+        delete m._yeptris_wasm_json_check;
+        try { await parseJson(bad); } catch (e) { es = e; }
+        m._yeptris_wasm_json_check = check;
+        assert.equal(ef?.name, "YamlError", JSON.stringify(bad));
+        assert.equal(es?.name, "YamlError", JSON.stringify(bad));
+        assert.equal(ef.message, es.message, JSON.stringify(bad));
+        assert.equal(ef.line, es.line, JSON.stringify(bad));
+        assert.equal(ef.column, es.column, JSON.stringify(bad));
+      }
+      // the strict reader's depth cap stays the gate's (256)
+      const deep = "[".repeat(300) + "]".repeat(300);
+      await assert.rejects(() => parseJson(deep),
+        (e) => e.name === "YamlError" && /not strict JSON/.test(e.message));
+      // ... and a document past the arena threshold still answers
+      const big = `{"pad":"${"x".repeat(20000)}","n":1}`;
+      assert.deepEqual(await parseJson(big), JSON.parse(big));
+    } finally {
+      m._yeptris_wasm_json_check = check;
+    }
+  });
+
+test("out: deleting the out info block falls back to the per-word doors (#2013)",
+  async () => {
+    const { load, dump, loadJSON, parseJson, serializeJson, wasmModule } =
+      await import("../src/index.js");
+    const m = await wasmModule();
+    const info = m._yeptris_wasm_out_info;
+    assert.equal(typeof info, "function");
+    const before = [
+      await dump({ a: [1, 2] }),
+      await load("a: [1, 2]\n"),
+      await loadJSON('{"a": 1}'),
+      await parseJson('{"a": 1}'),
+      await serializeJson({ a: [1, 2] }),
+    ];
+    delete m._yeptris_wasm_out_info;
+    const after = [
+      await dump({ a: [1, 2] }),
+      await load("a: [1, 2]\n"),
+      await loadJSON('{"a": 1}'),
+      await parseJson('{"a": 1}'),
+      await serializeJson({ a: [1, 2] }),
+    ];
+    m._yeptris_wasm_out_info = info;
+    assert.deepEqual(after, before);
+    // the restored block answers again
+    assert.deepEqual(await parseJson('{"back":true}'), { back: true });
+  });
+
+test("json door: parseJson/serializeJson/loadJSON answer Promises and never throw synchronously (#2013)",
+  async () => {
+    const I = await import("../src/index.js");
+    await I.init();
+    for (const [fn, arg, bad] of [
+      [I.parseJson, "parseJson", "{ \"a\": "],
+      [I.parseJson, "parseJson", 42],
+      [I.serializeJson, "serializeJson", 1n],
+      [I.loadJSON, "loadJSON", '{"a":'],
+    ]) {
+      let p;
+      assert.doesNotThrow(() => { p = fn(bad); }, arg);
+      assert.ok(p instanceof Promise, `${arg} must answer a Promise`);
+      await assert.rejects(p, (e) => e instanceof Error);
+    }
+    const p = I.parseJson('{"k":1}');
+    assert.ok(p instanceof Promise);
+    assert.deepEqual(await p, { k: 1 });
+    assert.deepEqual(await I.serializeJson({ k: 1 }), '{"k":1}');
+    assert.deepEqual(await I.loadJSON('{"k": 1}'), '{"k":1}');
+    // the cold posture (a FRESH module instance)
+    const fresh = await import("../src/index.js?cold-2013");
+    const cold = fresh.parseJson('{"k":1}');
+    assert.ok(cold instanceof Promise);
+    assert.deepEqual(await cold, { k: 1 });
+  });
 
 // ---- the CBOR face (cbor.h; RFC 8949; issue #70) -------------------------
 //
