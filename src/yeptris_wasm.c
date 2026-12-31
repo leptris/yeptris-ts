@@ -22,6 +22,16 @@
 #include "yeptris/validate.h"
 #include "yeptris/version.h"
 
+/* Engine-internal headers for the strict-JSON gate (yeptris-ts#115):
+ * yep_json_document is the RFC 8259 grammar's one truth (scan/json.c),
+ * yep_utf8_validate its encoding companion, yep_text_active the wasm
+ * SIMD128 kernel table our src/yeptris_wasm_simd.c provides. The engine
+ * is pinned per release (leptris-runtime.toml), so these stay in
+ * lockstep with the shim. */
+#include "common/simd_text.h"
+#include "encoding/encoding.h"
+#include "scan/json.h"
+
 static char *g_out;
 static size_t g_out_len;
 
@@ -609,6 +619,97 @@ int yeptris_wasm_json_check(const char *data, size_t len) {
     }
     yeptris_document_free(doc);
     return YEPTRIS_OK;
+}
+
+/* ---- the strict-JSON gate + self-render verdict (yeptris-ts#115) -------
+ *
+ * parseJson's validation leg without the document build the engine's
+ * constructor pays: yep_json_document is the strict grammar's one
+ * truth (the same call yeptris_parse_json's reject sequence runs) and
+ * validates in place with no allocations; the UTF-8 check runs only
+ * when the encoding gate (gate_scan) trips — the engine's own fallback
+ * order, the same messages. A document yep_json_document refuses falls
+ * to the constructor gate, so the accepted language (the 256-level
+ * depth boundary the fused walk carries) and every error message and
+ * line/column stay byte-identical to json_check.
+ *
+ * On accept the same call records ONE fact the host reads off a fixed
+ * heap word (no crossing): whether the engine's compact writer would
+ * answer this document's own bytes. That holds exactly when the text
+ * carries no backslash and has no float ('./e/E' outside strings —
+ * an exponent is an 'e'/'E' after a digit; the 'e' in true/false is
+ * not): then every number token is an INT record (the writer copies
+ * the span), every string a clean STR record (copied raw, UTF-8
+ * included), and the literals/structure spell identically. serializeJson
+ * compares JSON.stringify's text with the parsed text and, on
+ * identity, answers the text itself — the single-pass generation face. */
+static uint32_t g_json_gate_info[2]; /* [0] selfrender, [1] reserved */
+
+/* The facts scan (src/yeptris_wasm_simd.c): bit0 self-render, bit1
+ * container depth past 256, bit2 a backslash byte exists. */
+extern int yeptris_wasm_scan_json_facts(const char *p, size_t len);
+
+/* The engine's byte-offset error channel -> the 1-based line and BYTE
+ * column capture_json_error derives from it, without an engine call
+ * having set the error (the fast path's own reject sites). */
+static void capture_json_offset(const char *what, const char *data, size_t len, size_t off) {
+    snprintf(last_error, sizeof last_error, "%s at byte %zu", what, off);
+    if (off > len) {
+        off = len;
+    }
+    size_t ln = 1;
+    size_t line_start = 0;
+    for (size_t i = 0; i < off; i++) {
+        if (data[i] == '\n') {
+            ln++;
+            line_start = i + 1;
+        }
+    }
+    last_error_line = (int)ln;
+    last_error_column = (int)(off - line_start + 1);
+}
+
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_json_gate(const char *data, size_t len) {
+    g_json_gate_info[0] = 0;
+    if (data == NULL || len > (size_t)0xFFFFFFF0u) {
+        /* the engine entry owns the NULL arg and the >4 GiB refusal */
+        return yeptris_wasm_json_check(data, len);
+    }
+    size_t verr = 0;
+    if (!yep_json_document(data, len, &verr)) {
+        /* the constructor gate decides (it accepts depth 256 to the
+         * document walk's 255) and owns the pinned error text */
+        YeptrisStatus st = YEPTRIS_OK;
+        YeptrisDocument doc = yeptris_parse_json(data, len, &st);
+        if (doc == NULL || st != YEPTRIS_OK) {
+            return yw_json_fail(doc, data, len, st);
+        }
+        yeptris_document_free(doc);
+        g_json_gate_info[0] = (uint32_t)(yeptris_wasm_scan_json_facts(data, len) & 1);
+        return YEPTRIS_OK;
+    }
+    if (len > 0 && yep_text_active()->gate_scan(data, len)) {
+        size_t uerr = 0;
+        if (!yep_utf8_validate((const unsigned char *)data, len, &uerr)) {
+            capture_json_offset("ill-formed UTF-8", data, len, uerr);
+            return YEPTRIS_ERROR_ENCODING;
+        }
+    }
+    g_json_gate_info[0] = (uint32_t)(yeptris_wasm_scan_json_facts(data, len) & 1);
+    return YEPTRIS_OK;
+}
+
+EMSCRIPTEN_KEEPALIVE
+const uint32_t *yeptris_wasm_json_gate_info(void) { return g_json_gate_info; }
+
+/* The facts scan export (yeptris-ts#115): parseJson's fast lane runs it
+ * over a backslash-free string input whose grammar JSON.parse already
+ * proved — the depth cap and the self-render verdict in one pass. The
+ * host mirrors the bits: 1 self-render, 2 depth > 256, 4 backslash. */
+EMSCRIPTEN_KEEPALIVE
+int yeptris_wasm_json_scan_facts(const char *data, size_t len) {
+    return yeptris_wasm_scan_json_facts(data, len);
 }
 
 /* JSON wire in -> strict JSON out (serializeJson's leg; the py binding's
