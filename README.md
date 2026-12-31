@@ -281,15 +281,29 @@ sibling engine checkout, surfaced as an ES module.
 
 ```sh
 ./build.sh            # ENGINESRC=../yeptris/src by default
-node --test test/test.mjs
+npm test
 ```
 
-CI builds the engine ref and runs the same on every push and PR.
+The engine pin, node matrix and emsdk version live in
+[`leptris-runtime.toml`](leptris-runtime.toml) — the runtime SSOT the
+shared workflows read through their plan job. CI runs the shared
+`npm-wasm-release` dry run (build + `npm test` across the SSOT matrix)
+on every push and PR.
 
 ## Releasing
 
-`npm publish` runs through the dispatch-only workflow (Trusted
-Publishing — configure `leptris/yeptris-ts` + `release.yml` as the
-package's publisher on npmjs). The first publish is manual; after
-that, dispatch **Release** and the dist build + publish + GitHub
-release run as one train.
+Releases ride the shared `npm-wasm-release` train (npm Trusted
+Publishing via OIDC). Bump `package.json` and `leptris-runtime.toml`
+together in a merged PR — the merge triggers the release workflow — or
+dispatch **release** manually. The train builds and tests the full
+matrix, publishes to npm, and creates the `v<version>` tag + GitHub
+release with the wasm assets.
+
+- `release-dryrun` rehearses the train on PRs touching the release
+  machinery (no publish, no tag, no release).
+- `wasm-smoke` installs the published package from npm and round-trips
+  a wasm parse on the SSOT matrix.
+- `binding-surface-parity` reports engine-header parity for
+  `src/yeptris_wasm.c`.
+- The npm Trusted Publishing registration must name the **release**
+  workflow filename (`release.yml`) and repository `leptris/yeptris-ts`.

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Builds the ES module + wasm from the vendored engine sources.
-#   ENGINESRC defaults to ../yeptris/src (sibling checkout)
+# Builds the ES module + wasm from the engine sources at $ENGINESRC.
+#   The shared workflows check out leptris/yeptris at the SSOT
+#   engine_version tag (leptris-runtime.toml) and point ENGINESRC at
+#   its src/; locally it defaults to ../yeptris/src (a sibling checkout).
 set -euo pipefail
 cd "$(dirname "$0")"
 ENGINESRC="${ENGINESRC:-../yeptris/src}"

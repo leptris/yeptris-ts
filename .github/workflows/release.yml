@@ -1,0 +1,40 @@
+# Release — the shared npm-wasm-release train for yeptris-ts.
+#
+# The contract (leptris/.github docs/runtime-native-release.md): the
+# caller is thin; the SSOT lives in leptris-runtime.toml. The shared
+# workflow reads the plan, checks out leptris/yeptris at the SSOT
+# engine_version tag, builds the wasm on the SSOT node x os matrix,
+# runs the full `npm test`, publishes the package via npm Trusted
+# Publishing (OIDC — the registration names THIS caller workflow
+# filename, release.yml), and creates the v<package_version> tag + the
+# GitHub release with the dist/*.mjs + dist/*.wasm assets.
+#
+# A merge to main that bumps package.json / leptris-runtime.toml is the
+# release decision; workflow_dispatch re-runs the train (idempotent: an
+# already-published version is a no-op that still completes the tag and
+# the release).
+
+name: release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['package.json', 'leptris-runtime.toml']
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  actions: read
+
+jobs:
+  release:
+    uses: leptris/.github/.github/workflows/npm-wasm-release.yml@main
+    with:
+      ref: ''
+      publish: true
+    secrets: inherit

@@ -1,0 +1,34 @@
+# wasm-smoke — the post-publish smoke for the published npm package
+# (leptris/.github docs/runtime-native-release.md §5.6).
+#
+# Installs the PUBLISHED package from npm (never the checkout) on the
+# SSOT node x os matrix, asserts the installed version and that the
+# SSOT-declared engine version accessor ([ts].engine_version_fn =
+# version) equals the SSOT engine_version, and runs
+# scripts/runtime_smoke.mjs.
+
+name: wasm-smoke
+
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Published version to smoke (default: latest on npm)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    uses: leptris/.github/.github/workflows/npm-wasm-smoke.yml@main
+    with:
+      version: ${{ inputs.version || '' }}
+      ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+    secrets: inherit
