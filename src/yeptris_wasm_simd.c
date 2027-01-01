@@ -251,6 +251,32 @@ static ptrdiff_t yw_qbc_find(const char *s, size_t len) {
     return r < 0 ? r : (ptrdiff_t)i + r;
 }
 
+/* The JSON string-arm stop scan (engine #2016; the struct's 17th
+ * kernel): offset of the first '"', '\\', C0 control (< 0x20) or —
+ * when reject_high — byte >= 0x80, or -1 when the buffer holds no
+ * stop. The fused tape walk calls this slot on every JSON string
+ * (tape.c LSTR_SCAN / the columns walk); the engine's own wasm table
+ * carries the same kernel shape. Bit-identical to
+ * yep_text_json_str_find_scalar. */
+static ptrdiff_t yw_json_str_find(const char *s, size_t len, int reject_high) {
+    size_t i = 0;
+    v128_t dq = yw_splat('"'), bs = yw_splat('\\'), lim = yw_splat(0x20);
+    v128_t hi0 = yw_splat((char)0x80);
+    v128_t hsel = yw_splat(reject_high ? (char)-1 : (char)0);
+    for (; i + YW_CHUNK <= len; i += YW_CHUNK) {
+        v128_t v = wasm_v128_load((const void *)(s + i));
+        v128_t m = wasm_v128_or(
+            wasm_v128_or(wasm_i8x16_eq(v, dq), wasm_i8x16_eq(v, bs)), wasm_u8x16_lt(v, lim));
+        m = wasm_v128_or(m, wasm_v128_and(wasm_u8x16_ge(v, hi0), hsel)); /* >= 0x80 class */
+        uint32_t bits = (uint32_t)wasm_i8x16_bitmask(m);
+        if (bits != 0) {
+            return (ptrdiff_t)(i + (size_t)yw_ctz32(bits));
+        }
+    }
+    ptrdiff_t r = yep_text_json_str_find_scalar(s + i, len - i, reject_high);
+    return r < 0 ? r : (ptrdiff_t)i + r;
+}
+
 static int yw_gate_scan(const char *s, size_t len) {
     v128_t sp = yw_splat(0x20), del = yw_splat(0x7F);
     v128_t tab = yw_splat(0x09), lf = yw_splat(0x0A), cr = yw_splat(0x0D);
@@ -567,6 +593,11 @@ int yeptris_wasm_scan_json_facts(const char *p, size_t len) {
     return self ? YW_JSON_FACT_SELF : 0;
 }
 
+/* Member for member the engine's yep_text_kernels (common/simd_text.h):
+ * a positional initializer, so a slot the engine appends compiles as
+ * NULL here and traps at the first call ("null function or function
+ * signature mismatch" — the 0.6.128 json_str_find break). Append in
+ * the header's order. */
 static const yep_text_kernels yep_text_kernels_wasm = {
     yw_contains,
     yw_find,
@@ -584,6 +615,7 @@ static const yep_text_kernels yep_text_kernels_wasm = {
     yw_json_chunk,
     yw_json_stage1,
     yw_json_stage1_masks,
+    yw_json_str_find,
 };
 
 const yep_text_kernels *yep_text_active(void) { return &yep_text_kernels_wasm; }
