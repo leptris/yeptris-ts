@@ -409,7 +409,7 @@ test("dump: line breaks answer a literal block; what cannot ride one takes doubl
     "a: |-\n  l1\n  l2\n" +
     "b: |\n  l1\n" +
     "c: |+\n  l1\n\n" +
-    "d: |-2\n    l1\n    l2\n" +
+    "d: |2-\n    l1\n    l2\n" + // the engine's libyaml indicator order: digit before chomp
     'f: "a\\rb"\n' +
     'g: "a\\tb"\n' +
     'h: "x\\ty"\n' + // a tab is not blockable: only the escape can carry it
